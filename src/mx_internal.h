@@ -17,25 +17,45 @@ extern "C" {
 #endif
 
 /* Layout of the emulator's shared frame (AOSP VideoFrameSharer.h, VideoInfo):
- * this header, then width * height BGRA pixels, rows top-down. The emulator
- * writes the pixels first and then frameNumber / tsUs, without a lock. */
+ * this header, then width * height BGRA pixels, rows top-down, written in
+ * place without a lock.
+ *
+ * Two ways the emulator publishes frames (ModAVD#431):
+ * - Old emulators: frame_number is a plain counter, raised by one after the
+ *   pixels and ts_us are written. An odd number means nothing. A copy that
+ *   starts while the next frame is being written and ends before it is
+ *   published sees the same number before and after, so a torn frame can
+ *   pass; there is no way to tell from here.
+ * - Emulators that set MX_FPS_SEQLOCK in fps: frame_number is a sequence
+ *   number. It goes up by one (odd: being written) before the pixels are
+ *   written and by one again (even: complete) after the pixels and ts_us.
+ *   It moves by two per frame and may wrap. */
 typedef struct mx_video_info {
     uint32_t width;
     uint32_t height;
-    uint32_t fps;
+    uint32_t fps; /* frames per second; the top bit is MX_FPS_SEQLOCK, not part of it */
     uint32_t frame_number;
     uint64_t ts_us;
 } mx_video_info;
 
+#define MX_FPS_SEQLOCK 0x80000000u /* fps bit: frame_number is a sequence number, see above */
+#define MX_FPS_MASK 0x7FFFFFFFu    /* the frames per second in fps */
+
 #define MX_HEADER_SIZE 24
 #define MX_MAX_COPY_ATTEMPTS 3
 #define MX_DEFAULT_TIMEOUT_MS 2000
+/* Sequence mode: how long one mx_copy_frame() waits in all for an odd
+ * sequence number (a frame being written) to turn even. Writing a frame takes
+ * a few milliseconds; a number that stays odd this long belongs to an
+ * emulator that stopped mid-frame (paused, crashed), and the copy fails. */
+#define MX_SEQ_WAIT_MS 50
 
-/* mx_copy_frame() when the emulator published a new frame during every one
- * of the MX_MAX_COPY_ATTEMPTS copies: the buffer may mix two frames. Internal
- * only (positive, never a MODAVD_* code): modavd_capture() reports
- * MODAVD_E_NOT_READY; the MuMu-shaped shim hands the last copy over, as the
- * DLL it replaces did. */
+/* mx_copy_frame() when no copy is known to be whole: the emulator published
+ * a new frame during every one of the MX_MAX_COPY_ATTEMPTS copies, or (in
+ * sequence mode) a frame stayed half-written past MX_SEQ_WAIT_MS. The buffer
+ * may mix two frames. Internal only (positive, never a MODAVD_* code):
+ * modavd_capture() reports MODAVD_E_NOT_READY; the MuMu-shaped shim tries a
+ * few more times and then fails the capture, never handing such a buffer over. */
 #define MX_TORN 1
 
 /* mx_copy_frame() flag, internal only (modavd_capture() clears it): copy the
@@ -190,6 +210,31 @@ int mx_copy_frame(const mx_shm* shm, uint32_t format, uint32_t flags, int simd, 
  * everywhere else. */
 extern void (*mx_test_after_copy)(void* user);
 extern void* mx_test_after_copy_user;
+/* Tests only: the wait limit for an odd sequence number, MX_SEQ_WAIT_MS
+ * unless a test lowers it so a stuck writer does not keep it waiting. */
+extern int mx_test_seq_wait_ms;
+
+/* Memory ordering for the sequence protocol on the shared frame (the header
+ * is volatile, the pixels are not). mx_acquire_fence(): loads before it are
+ * done before any load or store after it. mx_release_fence(): loads and
+ * stores before it are done before any store after it (for the writer in the
+ * tests). x86 keeps loads in order and stores in order, so only the compiler
+ * must not move accesses across; ARM64 needs a real barrier. */
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#if defined(_M_ARM64) || defined(_M_ARM64EC)
+#define mx_acquire_fence() __dmb(_ARM64_BARRIER_ISHLD)
+#define mx_release_fence() __dmb(_ARM64_BARRIER_ISH)
+#else
+#define mx_acquire_fence() _ReadWriteBarrier()
+#define mx_release_fence() _ReadWriteBarrier()
+#endif
+#elif defined(__GNUC__) || defined(__clang__)
+#define mx_acquire_fence() __atomic_thread_fence(__ATOMIC_ACQUIRE)
+#define mx_release_fence() __atomic_thread_fence(__ATOMIC_RELEASE)
+#else
+#error "no memory barrier for this compiler"
+#endif
 
 #ifdef __cplusplus
 }

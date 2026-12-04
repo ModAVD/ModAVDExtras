@@ -35,6 +35,9 @@
 #define MAX_SLOTS 16
 #define DEFAULT_PORT_BASE 20000
 #define PORT_STEP 10
+/* Calls of mx_capture_frame() per capture while each copy may mix two frames
+ * (MX_TORN), before the capture fails. */
+#define SHIM_TORN_ROUNDS 10
 
 static modavd_handle g_slots[MAX_SLOTS];
 static int g_slot_ports[MAX_SLOTS];
@@ -203,9 +206,10 @@ EXPORT int nemu_connect(const wchar_t* path, int index)
         shim_log("connect index=%d port=%d: shared memory unavailable (%s)", index, port, modavd_strerror(rc));
         return 0;
     }
-    const mx_video_info* vi = (const mx_video_info*)h->shm.view;
-    shim_log("connect index=%d port=%d handle=%d %ux%u fps=%u frame=%u size=%zu", index, port, handle, vi->width,
-             vi->height, vi->fps, vi->frame_number, h->shm.size);
+    const volatile mx_video_info* vi = (const volatile mx_video_info*)h->shm.view;
+    uint32_t fps = vi->fps;
+    shim_log("connect index=%d port=%d handle=%d %ux%u fps=%u frame=%u size=%zu%s", index, port, handle, vi->width,
+             vi->height, fps & MX_FPS_MASK, vi->frame_number, h->shm.size, (fps & MX_FPS_SEQLOCK) ? " seqlock" : "");
 
     EnterCriticalSection(&g_lock);
     if (g_slots[handle - 1]) {
@@ -251,7 +255,7 @@ EXPORT int nemu_get_display_id(int handle, const char* pkg, int app_index)
 }
 
 /* Returns 0 on success (MuMu convention), -1 for a bad handle, -2 when no
- * frame is available, -3 when the buffer is too small. */
+ * whole frame is available, -3 when the buffer is too small. */
 EXPORT int nemu_capture_display(int handle, unsigned int display_id, int buffer_size, int* width, int* height,
                                 unsigned char* pixels)
 {
@@ -264,15 +268,19 @@ EXPORT int nemu_capture_display(int handle, unsigned int display_id, int buffer_
     memset(&info, 0, sizeof(info));
     info.size = sizeof(info);
     size_t size = (buffer_size > 0 && pixels) ? (size_t)buffer_size : 0;
-    /* mx_copy_frame, not modavd_capture: as the DLL this replaces did, report
-     * the size and a black frame before the first frame is published, and hand
-     * the last copy over when a new frame arrived during every copy, instead
-     * of failing (MaaCore would give up on this path at connect, or drop to its
-     * screencap speed test again). */
-    int rc = mx_capture_frame(h, MODAVD_FMT_RGBA, MODAVD_CAPTURE_BOTTOM_UP | MX_CAPTURE_UNPUBLISHED,
+    /* mx_capture_frame, not modavd_capture: as the DLL this replaces did, report
+     * the size and a black frame before the first frame is published, instead
+     * of failing (MaaCore would give up on this path at connect). A copy that
+     * may mix two frames (MX_TORN) is tried again a few times here, and then
+     * the capture fails: a torn frame handed over makes MaaCore match and tap
+     * against a picture that never was on screen (ModAVD#431). */
+    int rc = MX_TORN;
+    for (int round = 0; round < SHIM_TORN_ROUNDS && rc == MX_TORN; ++round) {
+        rc = mx_capture_frame(h, MODAVD_FMT_RGBA, MODAVD_CAPTURE_BOTTOM_UP | MX_CAPTURE_UNPUBLISHED,
                               size ? pixels : NULL, size, &info);
+    }
     if (rc == MX_TORN) {
-        rc = MODAVD_OK;
+        shim_log("capture handle=%d: no whole frame in %d rounds", handle, SHIM_TORN_ROUNDS);
     }
     if (rc == MODAVD_OK || rc == MODAVD_E_BUFFER) {
         if (width) {

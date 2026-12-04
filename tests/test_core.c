@@ -12,6 +12,11 @@
 #include "fake_frame.h"
 #include "modavd_extras.h"
 
+#ifndef _WIN32
+#include <pthread.h>
+#include <time.h>
+#endif
+
 static int g_failures;
 
 #define CHECK(cond)                                                                                                   \
@@ -318,7 +323,7 @@ static void test_capture_new_frame_mid_copy(void)
         CHECK_EQ(modavd_capture(h, 0, MODAVD_FMT_BGRA, 0, buf, sizeof(buf), &info), MODAVD_E_NOT_READY);
         CHECK_EQ(s.calls, MX_MAX_COPY_ATTEMPTS);
 
-        /* The shim's call: it hands the last copy over, so it needs to tell this apart. */
+        /* The shim's call: it tries again and then fails, so it needs to tell this apart. */
         s.remaining = MX_MAX_COPY_ATTEMPTS;
         s.calls = 0;
         CHECK_EQ(mx_copy_frame(&h->shm, MODAVD_FMT_RGBA, MODAVD_CAPTURE_BOTTOM_UP, 0, buf, sizeof(buf), &info),
@@ -328,6 +333,372 @@ static void test_capture_new_frame_mid_copy(void)
         mx_test_after_copy_user = NULL;
         modavd_close(h);
     }
+    fake_frame_destroy(&f);
+}
+
+static uint64_t test_now_ms(void)
+{
+#ifdef _WIN32
+    LARGE_INTEGER t, f;
+    QueryPerformanceCounter(&t);
+    QueryPerformanceFrequency(&f);
+    return (uint64_t)(t.QuadPart / (f.QuadPart / 1000));
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+#endif
+}
+
+static modavd_handle open_fake(int port)
+{
+    modavd_open_params p;
+    memset(&p, 0, sizeof(p));
+    p.size = sizeof(p);
+    p.console_port = port;
+    p.flags = MODAVD_OPEN_NO_START;
+    modavd_handle h = NULL;
+    CHECK_EQ(modavd_open(&p, &h), MODAVD_OK);
+    return h;
+}
+
+/* The hook as an emulator in sequence mode: a whole frame (two steps) written
+ * after each of the next `remaining` copies. */
+static void seq_frame_after_copy(void* user)
+{
+    publish_state* s = (publish_state*)user;
+    ++s->calls;
+    if (s->remaining > 0) {
+        --s->remaining;
+        fake_frame_seq_begin(s->frame);
+        fake_frame_seq_end(s->frame, 123456789ull);
+    }
+}
+
+/* The hook as an emulator in sequence mode that starts the next frame during
+ * the copy and is still writing it when the copy ends. */
+static void seq_begin_after_copy(void* user)
+{
+    publish_state* s = (publish_state*)user;
+    ++s->calls;
+    if (s->remaining > 0) {
+        --s->remaining;
+        fake_frame_seq_begin(s->frame);
+    }
+}
+
+/* ModAVD#431, sequence mode, one thread: the frame number callers see, waiting
+ * on a frame being written, a frame written during the copy, wrapping. */
+static void test_capture_seqlock(void)
+{
+    const int port = 65024;
+    const uint32_t w = 8, hgt = 4;
+    fake_frame f;
+    if (fake_frame_create(&f, port, w, hgt, w, hgt) != 0) {
+        CHECK(!"cannot create the fake frame");
+        return;
+    }
+    fake_frame_use_seqlock(&f, 7); /* sequence number 14 */
+    volatile mx_video_info* vi = (volatile mx_video_info*)f.view;
+    modavd_handle h = open_fake(port);
+    if (!h) {
+        fake_frame_destroy(&f);
+        return;
+    }
+    /* Whole frames, every format: frame_number is the sequence number / 2 (check_capture wants 7). */
+    check_capture(h, MODAVD_FMT_BGRA, 4, 0, w, hgt);
+    check_capture(h, MODAVD_FMT_BGR, 3, MODAVD_CAPTURE_BOTTOM_UP, w, hgt);
+    modavd_frame_info info;
+    memset(&info, 0, sizeof(info));
+    info.size = sizeof(info);
+    CHECK_EQ(modavd_capture(h, 0, MODAVD_FMT_BGRA, 0, NULL, 0, &info), MODAVD_OK); /* size probe */
+    CHECK_EQ(info.frame_number, 7);
+
+    uint8_t buf[8 * 4 * 4];
+    int saved_wait = mx_test_seq_wait_ms;
+    mx_test_seq_wait_ms = 20;
+
+    /* A frame is being written when the capture starts and stays so: wait, then fail, without copying. */
+    vi->frame_number = 15;
+    memset(buf, 0xA5, sizeof(buf));
+    uint64_t t0 = test_now_ms();
+    CHECK_EQ(mx_copy_frame(&h->shm, MODAVD_FMT_BGRA, 0, 0, buf, sizeof(buf), &info), MX_TORN);
+    uint64_t took = test_now_ms() - t0;
+    CHECK(took >= 19 && took < 2000);
+    for (size_t i = 0; i < sizeof(buf); ++i) {
+        CHECK_EQ(buf[i], 0xA5);
+    }
+    CHECK_EQ(modavd_capture(h, 0, MODAVD_FMT_BGRA, 0, buf, sizeof(buf), &info), MODAVD_E_NOT_READY);
+    /* The shim's flag does not skip the wait either. */
+    CHECK_EQ(mx_copy_frame(&h->shm, MODAVD_FMT_RGBA, MX_CAPTURE_UNPUBLISHED, 0, buf, sizeof(buf), &info), MX_TORN);
+    vi->frame_number = 16;
+    CHECK_EQ(modavd_capture(h, 0, MODAVD_FMT_BGRA, 0, buf, sizeof(buf), &info), MODAVD_OK);
+    CHECK_EQ(info.frame_number, 8);
+
+    /* A whole frame written during the first copy: the second copy is taken. */
+    publish_state s = { &f, 1, 0 };
+    mx_test_after_copy = seq_frame_after_copy;
+    mx_test_after_copy_user = &s;
+    CHECK_EQ(modavd_capture(h, 0, MODAVD_FMT_BGRA, 0, buf, sizeof(buf), &info), MODAVD_OK);
+    CHECK_EQ(s.calls, 2);
+    CHECK_EQ(info.frame_number, 9);
+    CHECK_EQ(vi->frame_number, 18);
+
+    /* A frame written during every copy: no frame. */
+    s.remaining = MX_MAX_COPY_ATTEMPTS;
+    s.calls = 0;
+    CHECK_EQ(mx_copy_frame(&h->shm, MODAVD_FMT_BGRA, 0, 0, buf, sizeof(buf), &info), MX_TORN);
+    CHECK_EQ(s.calls, MX_MAX_COPY_ATTEMPTS);
+
+    /* The next frame starts during the copy and is not done when the copy
+     * ends: the frame number has not changed yet in the old scheme's sense,
+     * but it is odd now, so the copy does not count and the next one waits. */
+    s.remaining = 1;
+    s.calls = 0;
+    mx_test_after_copy = seq_begin_after_copy;
+    CHECK_EQ(mx_copy_frame(&h->shm, MODAVD_FMT_BGRA, 0, 0, buf, sizeof(buf), &info), MX_TORN);
+    CHECK_EQ(s.calls, 1);
+    fake_frame_seq_end(&f, 123456789ull);
+
+    /* The sequence number wraps: frame numbers go on from 0. */
+    mx_test_after_copy = seq_frame_after_copy;
+    vi->frame_number = 0xFFFFFFFEu;
+    s.remaining = 0;
+    s.calls = 0;
+    CHECK_EQ(modavd_capture(h, 0, MODAVD_FMT_BGRA, 0, buf, sizeof(buf), &info), MODAVD_OK);
+    CHECK_EQ(info.frame_number, 0x7FFFFFFFu);
+    s.remaining = 1;
+    CHECK_EQ(modavd_capture(h, 0, MODAVD_FMT_BGRA, 0, buf, sizeof(buf), &info), MODAVD_OK);
+    CHECK_EQ(vi->frame_number, 0);
+    CHECK_EQ(info.frame_number, 0);
+
+    /* Started, nothing published yet (sequence 0, timestamp 0): not ready, as before. */
+    mx_test_after_copy = NULL;
+    mx_test_after_copy_user = NULL;
+    vi->ts_us = 0;
+    CHECK_EQ(modavd_capture(h, 0, MODAVD_FMT_BGRA, 0, buf, sizeof(buf), &info), MODAVD_E_NOT_READY);
+    CHECK_EQ(mx_copy_frame(&h->shm, MODAVD_FMT_BGRA, MX_CAPTURE_UNPUBLISHED, 0, buf, sizeof(buf), &info), MODAVD_OK);
+    CHECK_EQ(info.frame_number, 0);
+
+    mx_test_seq_wait_ms = saved_wait;
+    modavd_close(h);
+    fake_frame_destroy(&f);
+}
+
+/* An emulator without the sequence flag: an odd frame number is just a
+ * number. The capture neither waits nor fails on it. */
+static void test_capture_old_odd_frame(void)
+{
+    const int port = 65025;
+    fake_frame f;
+    if (fake_frame_create(&f, port, 8, 4, 8, 4) != 0) {
+        CHECK(!"cannot create the fake frame");
+        return;
+    }
+    volatile mx_video_info* vi = (volatile mx_video_info*)f.view;
+    CHECK_EQ(vi->fps & MX_FPS_SEQLOCK, 0);
+    modavd_handle h = open_fake(port);
+    if (h) {
+        int saved_wait = mx_test_seq_wait_ms;
+        mx_test_seq_wait_ms = 5000; /* a wait would show in the time taken */
+        uint8_t buf[8 * 4 * 4];
+        modavd_frame_info info;
+        memset(&info, 0, sizeof(info));
+        info.size = sizeof(info);
+        uint64_t t0 = test_now_ms();
+        for (uint32_t n = 1; n < 40; n += 2) {
+            vi->frame_number = n;
+            CHECK_EQ(modavd_capture(h, 0, MODAVD_FMT_BGRA, 0, buf, sizeof(buf), &info), MODAVD_OK);
+            CHECK_EQ(info.frame_number, n);
+        }
+        CHECK(test_now_ms() - t0 < 1000);
+        mx_test_seq_wait_ms = saved_wait;
+        modavd_close(h);
+    }
+    fake_frame_destroy(&f);
+}
+
+static char g_last_open_log[512];
+static void keep_open_log(int level, const char* msg, void* user)
+{
+    (void)level;
+    (void)user;
+    if (strncmp(msg, "open ", 5) == 0) {
+        snprintf(g_last_open_log, sizeof(g_last_open_log), "%s", msg);
+    }
+}
+
+/* The flag is not part of the frame rate the log shows. */
+static void test_open_log_fps(void)
+{
+    const int port = 65026;
+    fake_frame f;
+    if (fake_frame_create(&f, port, 8, 4, 8, 4) != 0) {
+        CHECK(!"cannot create the fake frame");
+        return;
+    }
+    modavd_set_log(keep_open_log, NULL);
+    g_last_open_log[0] = 0;
+    modavd_handle h = open_fake(port);
+    modavd_close(h);
+    CHECK(strstr(g_last_open_log, " fps=60 frame=7 ") != NULL);
+    CHECK(strstr(g_last_open_log, "seqlock") == NULL);
+
+    fake_frame_use_seqlock(&f, 7);
+    g_last_open_log[0] = 0;
+    h = open_fake(port);
+    modavd_close(h);
+    modavd_set_log(NULL, NULL);
+    CHECK(strstr(g_last_open_log, " fps=60 frame=14 ") != NULL);
+    CHECK(strstr(g_last_open_log, " seqlock ") != NULL);
+    CHECK(strstr(g_last_open_log, "2147483") == NULL);
+    fake_frame_destroy(&f);
+}
+
+/* ---- sequence mode under a real writer ---- */
+
+typedef struct seq_writer {
+    fake_frame* frame;
+    uint32_t w, h;
+    volatile int stop;
+    uint32_t frames; /* written, read after the thread ended */
+} seq_writer;
+
+/* Writes one frame the way the emulator does in sequence mode: every pixel is
+ * the frame number callers will see for it, and the timestamp derives from it. */
+static void seq_write_frame(fake_frame* f, size_t pixels)
+{
+    volatile mx_video_info* vi = (volatile mx_video_info*)f->view;
+    uint32_t* px = (uint32_t*)(void*)(f->view + MX_HEADER_SIZE);
+    uint32_t next = (vi->frame_number + 2u) >> 1;
+    fake_frame_seq_begin(f);
+    for (size_t i = 0; i < pixels; ++i) {
+        px[i] = next;
+    }
+    fake_frame_seq_end(f, (uint64_t)next * 1000u + 1u);
+}
+
+/* Writes frames until told to stop. Between frames it idles for a varying
+ * while (busy, so that it does not sleep a whole timer tick), so readers find
+ * both quiet moments and frames being written. */
+static void seq_writer_run(seq_writer* wr)
+{
+    volatile uint32_t idle = 0;
+    while (!wr->stop) {
+        seq_write_frame(wr->frame, (size_t)wr->w * wr->h);
+        ++wr->frames;
+        uint32_t spins = (wr->frames * 7919u) % 40000u;
+        for (uint32_t i = 0; i < spins; ++i) {
+            idle = idle + 1u;
+        }
+    }
+}
+
+#ifdef _WIN32
+static DWORD WINAPI seq_writer_main(LPVOID arg)
+{
+    seq_writer_run((seq_writer*)arg);
+    return 0;
+}
+#else
+static void* seq_writer_main(void* arg)
+{
+    seq_writer_run((seq_writer*)arg);
+    return NULL;
+}
+#endif
+
+static void count_copy(void* user) { ++*(int*)user; }
+
+/* ModAVD#431: one thread writes frames in sequence mode without pause, this
+ * one captures thousands of times. Every capture that succeeds holds exactly
+ * one frame: all pixels the same, and the frame number and timestamp match. */
+static void test_capture_seqlock_stress(void)
+{
+    const int port = 65027, captures = 5000;
+    const uint32_t w = 256, hgt = 128;
+    fake_frame f;
+    if (fake_frame_create(&f, port, w, hgt, w, hgt) != 0) {
+        CHECK(!"cannot create the fake frame");
+        return;
+    }
+    fake_frame_use_seqlock(&f, 0);
+    seq_write_frame(&f, (size_t)w * hgt); /* frame 1, before the writer runs */
+    modavd_handle h = open_fake(port);
+    size_t size = (size_t)w * hgt * 4;
+    uint32_t* buf = (uint32_t*)malloc(size);
+    if (!h || !buf) {
+        CHECK(!"cannot open the fake frame");
+        free(buf);
+        modavd_close(h);
+        fake_frame_destroy(&f);
+        return;
+    }
+    seq_writer wr;
+    memset(&wr, 0, sizeof(wr));
+    wr.frame = &f;
+    wr.w = w;
+    wr.h = hgt;
+#ifdef _WIN32
+    HANDLE thread = CreateThread(NULL, 0, seq_writer_main, &wr, 0, NULL);
+    CHECK(thread != NULL);
+#else
+    pthread_t thread;
+    CHECK(pthread_create(&thread, NULL, seq_writer_main, &wr) == 0);
+#endif
+    int copies = 0;
+    mx_test_after_copy = count_copy;
+    mx_test_after_copy_user = &copies;
+    int ok = 0, not_ready = 0, torn = 0;
+    uint32_t last = 0;
+    for (int i = 0; i < captures; ++i) {
+        modavd_frame_info info;
+        memset(&info, 0, sizeof(info));
+        info.size = sizeof(info);
+        int rc = modavd_capture(h, 0, MODAVD_FMT_BGRA, 0, buf, size, &info);
+        if (rc == MODAVD_E_NOT_READY) {
+            ++not_ready;
+            continue;
+        }
+        CHECK_EQ(rc, MODAVD_OK);
+        if (rc != MODAVD_OK) {
+            continue;
+        }
+        ++ok;
+        size_t bad = 0;
+        for (size_t p = 0; p < (size_t)w * hgt; ++p) {
+            if (buf[p] != buf[0]) {
+                ++bad;
+            }
+        }
+        if (bad || buf[0] != info.frame_number || info.timestamp_us != (uint64_t)info.frame_number * 1000u + 1u) {
+            if (torn < 5) {
+                fprintf(stderr, "capture %d: frame %u ts %llu, first pixel %u, %zu pixels differ\n", i,
+                        info.frame_number, (unsigned long long)info.timestamp_us, buf[0], bad);
+            }
+            ++torn;
+        }
+        CHECK(info.frame_number >= last); /* never goes back */
+        last = info.frame_number;
+    }
+    mx_test_after_copy = NULL;
+    mx_test_after_copy_user = NULL;
+    wr.stop = 1;
+#ifdef _WIN32
+    if (thread) {
+        WaitForSingleObject(thread, INFINITE);
+        CloseHandle(thread);
+    }
+#else
+    pthread_join(thread, NULL);
+#endif
+    printf("test_core: seqlock stress: %d captures, %d whole, %d not ready, %d copies, %u frames written, %d torn\n",
+           captures, ok, not_ready, copies, wr.frames, torn);
+    CHECK_EQ(torn, 0);
+    CHECK(ok >= captures / 100);
+    CHECK(wr.frames > 100);
+    free(buf);
+    modavd_close(h);
     fake_frame_destroy(&f);
 }
 
@@ -612,6 +983,10 @@ int main(int argc, char** argv)
     test_capture_from_fake_frame();
     test_capture_before_first_frame();
     test_capture_new_frame_mid_copy();
+    test_capture_seqlock();
+    test_capture_old_odd_frame();
+    test_open_log_fps();
+    test_capture_seqlock_stress();
     test_capture_odd_sizes();
     test_convert_row();
     test_log_callback();

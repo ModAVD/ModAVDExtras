@@ -91,6 +91,34 @@ static void fake_frame_set_size(fake_frame* f, uint32_t w, uint32_t h)
     vi->height = h;
 }
 
+/* Makes the region one of an emulator that writes a sequence number
+ * (ModAVD#431): fps gets MX_FPS_SEQLOCK and frame_number is 2 * frame
+ * (even: no frame being written), so captures report frame. */
+static inline void fake_frame_use_seqlock(fake_frame* f, uint32_t frame)
+{
+    volatile mx_video_info* vi = (volatile mx_video_info*)f->view;
+    vi->fps = (vi->fps & MX_FPS_MASK) | MX_FPS_SEQLOCK;
+    vi->frame_number = frame * 2u;
+}
+
+/* Sequence mode writer, as the emulator does it: odd before the pixels... */
+static inline void fake_frame_seq_begin(fake_frame* f)
+{
+    volatile mx_video_info* vi = (volatile mx_video_info*)f->view;
+    vi->frame_number = vi->frame_number + 1u;
+    mx_release_fence(); /* the odd number is seen before any pixel */
+}
+
+/* ...and even after the pixels and the timestamp. */
+static inline void fake_frame_seq_end(fake_frame* f, uint64_t ts_us)
+{
+    volatile mx_video_info* vi = (volatile mx_video_info*)f->view;
+    mx_release_fence(); /* the pixels are seen before the timestamp */
+    vi->ts_us = ts_us;
+    mx_release_fence(); /* and both before the even number */
+    vi->frame_number = vi->frame_number + 1u;
+}
+
 static void fake_frame_destroy(fake_frame* f)
 {
 #ifdef _WIN32
