@@ -110,6 +110,46 @@ int main(int argc, char** argv)
 
     nemu_disconnect(handle);
     CHECK(nemu_capture_display(handle, 0, 0, &cw, &ch, NULL) == -1);
+
+    /* ModAVD#431: an emulator that writes the sequence number. A whole frame
+     * is handed over; a frame that stays half-written is not: the capture
+     * fails (-2, like no frame) and the buffer is left alone. */
+    {
+        const int sport = 65023;
+        fake_frame sf;
+        SOCKET sl = fake_listen(sport);
+        if (fake_frame_create(&sf, sport, w, h, w, h) != 0 || sl == INVALID_SOCKET) {
+            fprintf(stderr, "cannot create the sequence mode fake frame\n");
+            return 1;
+        }
+        fake_frame_use_seqlock(&sf, 7);
+        int sh = nemu_connect(scratch, sport);
+        CHECK(sh > 0);
+        CHECK(nemu_capture_display(sh, 0, (int)size, &cw, &ch, buf) == 0);
+        CHECK(cw == (int)w && ch == (int)h);
+        CHECK(buf[0] == (uint8_t)(h - 1) && buf[1] == (uint8_t)(h - 1) && buf[2] == 0 && buf[3] == 0xFF);
+
+        volatile mx_video_info* svi = (volatile mx_video_info*)sf.view;
+        svi->frame_number = 15; /* being written, and the writer never finishes */
+        memset(buf, 0xA5, size);
+        cw = ch = -1;
+        DWORD t0 = GetTickCount();
+        CHECK(nemu_capture_display(sh, 0, (int)size, &cw, &ch, buf) == -2);
+        DWORD took = GetTickCount() - t0;
+        CHECK(took < 5000); /* 10 tries of at most ~50 ms each */
+        CHECK(cw == -1 && ch == -1);
+        int touched = 0;
+        for (size_t i = 0; i < size; ++i) {
+            touched |= buf[i] != 0xA5;
+        }
+        CHECK(!touched);
+        /* Once the frame is done, captures go on. */
+        svi->frame_number = 16;
+        CHECK(nemu_capture_display(sh, 0, (int)size, &cw, &ch, buf) == 0);
+        nemu_disconnect(sh);
+        fake_frame_destroy(&sf);
+        fake_unlisten(sl);
+    }
     free(buf);
 
     /* No frame on that port and nothing listens: connect fails with 0. */
@@ -206,6 +246,11 @@ int main(int argc, char** argv)
         CHECK(strstr(text, "connect index=65003 port=65003 handle=1 48x20 fps=60 frame=7") != NULL);
         CHECK(strstr(text, "disconnect handle=1 port=65003") != NULL);
         CHECK(strstr(text, "connect index=65021 port=65021: shared memory unavailable") != NULL);
+        /* The sequence flag is not part of the frame rate. */
+        CHECK(strstr(text, "connect index=65023 port=65023 handle=1 48x20 fps=60 frame=14 size=") != NULL);
+        CHECK(strstr(text, " seqlock\n") != NULL || strstr(text, " seqlock\r\n") != NULL);
+        CHECK(strstr(text, "capture handle=1: no whole frame in 10 rounds") != NULL);
+        CHECK(strstr(text, "2147483") == NULL);
     }
 
     /* A frame left over with no emulator behind it: not mapped, so it can go. */

@@ -12,12 +12,29 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 static void sleep_ms(int ms) { Sleep((DWORD)ms); }
+static void yield_cpu(void) { SwitchToThread(); }
+static uint64_t now_us(void)
+{
+    LARGE_INTEGER t, f;
+    QueryPerformanceCounter(&t);
+    QueryPerformanceFrequency(&f);
+    return (uint64_t)(t.QuadPart / f.QuadPart) * 1000000u + (uint64_t)(t.QuadPart % f.QuadPart) * 1000000u /
+                                                                (uint64_t)f.QuadPart;
+}
 #else
+#include <sched.h>
 #include <time.h>
 static void sleep_ms(int ms)
 {
     struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
     nanosleep(&ts, NULL);
+}
+static void yield_cpu(void) { sched_yield(); }
+static uint64_t now_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
 }
 #endif
 
@@ -234,8 +251,10 @@ int modavd_open(const modavd_open_params* params, modavd_handle* out)
     inst->simd = mx_cpu_simd();
     inst->shm = shm;
     const volatile mx_video_info* vi = (const volatile mx_video_info*)shm.view;
-    mx_log(MODAVD_LOG_INFO, "open port=%d %ux%u fps=%u frame=%u size=%zu client=%s", port, vi->width, vi->height,
-           vi->fps, vi->frame_number, shm.size, params->client_name ? params->client_name : "-");
+    uint32_t fps = vi->fps;
+    mx_log(MODAVD_LOG_INFO, "open port=%d %ux%u fps=%u frame=%u size=%zu%s client=%s", port, vi->width, vi->height,
+           fps & MX_FPS_MASK, vi->frame_number, shm.size, (fps & MX_FPS_SEQLOCK) ? " seqlock" : "",
+           params->client_name ? params->client_name : "-");
 #ifdef _WIN32
     InitializeSRWLock((PSRWLOCK)&inst->shm_lock);
     /* NO_START with no console trusts the mapping as it is, unwatched. */
@@ -405,6 +424,38 @@ void mx_convert_row(const uint8_t* src, uint8_t* dst, uint32_t width, uint32_t f
 
 void (*mx_test_after_copy)(void* user) = NULL;
 void* mx_test_after_copy_user = NULL;
+int mx_test_seq_wait_ms = MX_SEQ_WAIT_MS;
+
+/* Sequence mode: yield the CPU this long while a frame is being written before
+ * sleeping a millisecond at a time (a sleep may take a whole timer tick). */
+#define MX_SEQ_SPIN_US 2000
+
+/* Sequence mode: reads the sequence number until it is even (no frame being
+ * written) and returns 1 with it in *seq. Returns 0 once MX_SEQ_WAIT_MS have
+ * passed since the first odd number of this capture (*odd_since, 0 = none yet). */
+static int seq_wait_even(const volatile mx_video_info* vi, uint64_t* odd_since, uint32_t* seq)
+{
+    for (;;) {
+        uint32_t s = vi->frame_number;
+        if (!(s & 1u)) {
+            *seq = s;
+            return 1;
+        }
+        uint64_t now = now_us() + 1; /* never 0 */
+        if (!*odd_since) {
+            *odd_since = now;
+        }
+        uint64_t waited = now - *odd_since;
+        if (waited >= (uint64_t)mx_test_seq_wait_ms * 1000u) {
+            return 0;
+        }
+        if (waited < MX_SEQ_SPIN_US) {
+            yield_cpu();
+        } else {
+            sleep_ms(1);
+        }
+    }
+}
 
 int mx_copy_frame(const mx_shm* shm, uint32_t format, uint32_t flags, int simd, void* buf, size_t buf_size,
                   modavd_frame_info* info)
@@ -414,13 +465,17 @@ int mx_copy_frame(const mx_shm* shm, uint32_t format, uint32_t flags, int simd, 
         return MODAVD_E_INVALID;
     }
     const volatile mx_video_info* vi = (const volatile mx_video_info*)shm->view;
+    /* An emulator that writes the sequence number says so in fps; one that
+     * does not keeps the old check below (an odd number means nothing there). */
+    int seqlock = (vi->fps & MX_FPS_SEQLOCK) != 0;
     uint32_t w = vi->width;
     uint32_t h = vi->height;
     info->width = (int32_t)w;
     info->height = (int32_t)h;
     info->stride = (int32_t)(w * (uint32_t)bpp);
     info->format = format;
-    info->frame_number = vi->frame_number;
+    /* Callers see one more per frame either way. */
+    info->frame_number = seqlock ? vi->frame_number >> 1 : vi->frame_number;
     info->timestamp_us = vi->ts_us;
     /* Dimensions are set before the first frame is published. The counter
      * can wrap to zero, and a published static frame need not advance. */
@@ -440,9 +495,19 @@ int mx_copy_frame(const mx_shm* shm, uint32_t format, uint32_t flags, int simd, 
     const uint8_t* src = shm->view + MX_HEADER_SIZE;
     uint8_t* dst = (uint8_t*)buf;
     size_t src_stride = (size_t)w * 4;
-    /* No lock on the writer's side: copy again if a new frame was published meanwhile. */
+    /* No lock on the writer's side: copy again if a frame was written meanwhile. */
+    uint64_t odd_since = 0;
     for (int attempt = 0; attempt < MX_MAX_COPY_ATTEMPTS; ++attempt) {
-        uint32_t before = vi->frame_number;
+        uint32_t before;
+        if (seqlock) {
+            /* Odd: the emulator is writing a frame right now; copy once it is done. */
+            if (!seq_wait_even(vi, &odd_since, &before)) {
+                return MX_TORN;
+            }
+            mx_acquire_fence(); /* the pixels are read after the sequence number */
+        } else {
+            before = vi->frame_number;
+        }
         for (uint32_t y = 0; y < h; ++y) {
             uint32_t sy = (flags & MODAVD_CAPTURE_BOTTOM_UP) ? h - 1 - y : y;
             mx_convert_row(src + (size_t)sy * src_stride, dst + (size_t)y * (size_t)info->stride, w, format, simd);
@@ -450,11 +515,22 @@ int mx_copy_frame(const mx_shm* shm, uint32_t format, uint32_t flags, int simd, 
         if (mx_test_after_copy) {
             mx_test_after_copy(mx_test_after_copy_user);
         }
-        uint32_t after = vi->frame_number;
-        info->frame_number = after;
-        info->timestamp_us = vi->ts_us;
-        if (after == before) {
-            return MODAVD_OK;
+        if (seqlock) {
+            uint64_t ts = vi->ts_us;
+            mx_acquire_fence(); /* the pixels and ts_us are read before the sequence number again */
+            if (vi->frame_number == before) {
+                /* Unchanged and even: no frame was written during the copy. */
+                info->frame_number = before >> 1;
+                info->timestamp_us = ts;
+                return MODAVD_OK;
+            }
+        } else {
+            uint32_t after = vi->frame_number;
+            info->frame_number = after;
+            info->timestamp_us = vi->ts_us;
+            if (after == before) {
+                return MODAVD_OK;
+            }
         }
     }
     return MX_TORN;
@@ -498,8 +574,9 @@ int modavd_capture(modavd_handle h, int display, uint32_t format, uint32_t flags
     }
     int rc = mx_capture_frame(h, format, flags & ~MX_CAPTURE_UNPUBLISHED, buf, buf_size, info);
     if (rc == MX_TORN) {
-        mx_log(MODAVD_LOG_WARN, "port=%d: a new frame arrived during each of %d copies", h->console_port,
-               MX_MAX_COPY_ATTEMPTS);
+        mx_log(MODAVD_LOG_WARN,
+               "port=%d: no whole frame: a new frame arrived during each of %d copies, or one stayed half-written",
+               h->console_port, MX_MAX_COPY_ATTEMPTS);
         return MODAVD_E_NOT_READY;
     }
     return rc;
