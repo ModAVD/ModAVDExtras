@@ -10,7 +10,7 @@ For the general rules (language, commit messages, attribution, privacy, how to t
 
 - `include/modavd_extras.h` is the public interface, `src/` is the library, `shim/mumu_shim.c` is the Windows-only compatibility shim `external_renderer_ipc.dll`, and `tests/` holds the unit tests.
 - `build.ps1` is the Windows build entry, and `CMakeLists.txt` is the build file shared by all platforms (the language is C11, not C++).
-- `scripts/` holds the repository check scripts, not build helpers for the library: `privacy.py`, `repo_checks.py` and `test_repo_checks.py` are byte for byte the same as in the main ModAVD repository and CI compares them; change them in ModAVD first and copy them here unchanged. `privacy-allowlist.json` belongs to this repository.
+- `scripts/` holds the repository check scripts, not build helpers for the library: `privacy.py` is byte for byte the same as in the main ModAVD repository and CI compares it; change it in ModAVD first and copy it here unchanged. `privacy-allowlist.json` belongs to this repository.
 - `release/` holds the checksums and notes written at release time, `changelog.d/` holds the small release-note files (see `changelog.d/README.md`), and `NOTICE`, `LICENSE` and `COPYING` record the licenses.
 
 ## Boundaries
@@ -27,5 +27,5 @@ For the general rules (language, commit messages, attribution, privacy, how to t
 - Windows: `pwsh -NoProfile -File .\build.ps1` (needs Visual Studio 2022 or Build Tools, CMake and Ninja); by default it runs ctest after the build. Linux and macOS: `cmake -S . -B build -DCMAKE_BUILD_TYPE=Release`, `cmake --build build`, `ctest --test-dir build --output-on-failure`. Warnings are errors.
 - Unit tests need no emulator; they use the fake shared memory in `tests/fake_frame.h`. A new feature or a bug fix comes with a unit test; before committing, break the code under test on purpose in one or two places, check that the test goes red, and put the result in the PR.
 - Tests on a ModAVD instance (screenshot latency, comparison with the old shim) go in the PR: how many runs, which resolution, and the load at the time.
-- If you change scripts (`build.ps1`, `scripts/`): check `.ps1` syntax with the PowerShell parser; run `python -I -X utf8 scripts/test_repo_checks.py`.
+- If you change scripts (`build.ps1`, `scripts/`): check `.ps1` syntax with the PowerShell parser.
 - If you change `.github/workflows/`: pin third-party actions to a full 40-character commit SHA, do not use `pull_request_target`, and do not use self-hosted runners.
