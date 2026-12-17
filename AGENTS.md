@@ -10,7 +10,7 @@
 
 - `include/modavd_extras.h` 是对外的接口，`src/` 是库的实现，`shim/mumu_shim.c` 是 Windows 才有的兼容外壳 `external_renderer_ipc.dll`，`tests/` 是单元测试。
 - `build.ps1` 是 Windows 的构建入口，`CMakeLists.txt` 是各平台共用的构建文件（语言是 C11，不是 C++）。
-- `scripts/` 是仓库检查脚本，不是库的构建辅助：`privacy.py`、`repo_checks.py`、`test_repo_checks.py` 与 ModAVD 主仓逐字节相同，CI 会核对，要改先改 ModAVD 再原样同步过来；`privacy-allowlist.json` 是本仓库自己的。
+- `scripts/` 是仓库检查脚本，不是库的构建辅助：`privacy.py` 与 ModAVD 主仓逐字节相同，CI 会核对，要改先改 ModAVD 再原样同步过来；`privacy-allowlist.json` 是本仓库自己的。
 - `release/` 是发版时放的校验和与说明，`changelog.d/` 是更新说明的小文件（见 `changelog.d/README.md`），`NOTICE`、`LICENSE`、`COPYING` 记录许可证。
 
 ## 改动的边界
@@ -27,5 +27,5 @@
 - Windows：`pwsh -NoProfile -File .\build.ps1`（要 Visual Studio 2022 或 Build Tools、CMake、Ninja），默认编完就跑 ctest。Linux、macOS：`cmake -S . -B build -DCMAKE_BUILD_TYPE=Release`、`cmake --build build`、`ctest --test-dir build --output-on-failure`。编译把警告当错误。
 - 单元测试不需要模拟器，用 `tests/fake_frame.h` 的假共享内存。新功能和修的 bug 带单元测试；提交前把被测代码故意改坏一两处，确认测试会红，结果写进 PR。
 - 在 ModAVD 实例上的实测（截图延迟、和旧外壳对比）写进 PR：测了几次、什么分辨率、当时的负载。
-- 改了脚本（`build.ps1`、`scripts/`）：`.ps1` 用 PowerShell 解析器查语法；`python -I -X utf8 scripts/test_repo_checks.py`。
+- 改了脚本（`build.ps1`、`scripts/`）：`.ps1` 用 PowerShell 解析器查语法。
 - 改了 `.github/workflows/`：第三方 action 钉到 40 位提交 SHA，不用 `pull_request_target`，不用自托管 runner。

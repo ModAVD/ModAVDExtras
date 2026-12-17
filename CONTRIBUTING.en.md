@@ -2,7 +2,7 @@
 
 [简体中文](CONTRIBUTING.md) | **English**
 
-For the general rules of the ModAVD organization, see [CONTRIBUTING.en.md of ModAVD](https://github.com/ModAVD/ModAVD/blob/main/CONTRIBUTING.en.md) and [Contributing](https://modavd.github.io/en/develop/) on the docs site. In short: open an issue to discuss first, open the PR from your own fork, use your GitHub noreply email for your commits, do not write `Co-authored-by`, and if you use an AI tool, have it test its own work and say so in the PR.
+For the general rules of the ModAVD organization, see [CONTRIBUTING.en.md of ModAVD](https://github.com/ModAVD/ModAVD/blob/main/CONTRIBUTING.en.md) and [Contributing](https://modavd.github.io/en/develop/) on the docs site. In short: open an issue to discuss first, open the PR from your own fork, prefer your GitHub noreply email for your commits, do not write `Co-authored-by`, and if you use an AI tool, have it test its own work and say so in the PR.
 
 These are the rules of this repository.
 
