@@ -29,7 +29,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "build failed" }
           ctest --test-dir build -C Release --output-on-failure
           if ($LASTEXITCODE -ne 0) { throw "tests failed" }
-          # In the format of release/<version>.SHA256SUMS.txt.
+          # Print diagnostic checksums for the Windows artifacts.
           Get-ChildItem build\Release\*.dll | Sort-Object Name | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name }
       - name: Upload the Windows libraries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -59,7 +59,7 @@ jobs:
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build
           ctest --test-dir build --output-on-failure
-          # In the format of release/<version>.SHA256SUMS.txt, and what the library needs from the system.
+          # Print a diagnostic checksum and what the library needs from the system.
           cd build
           if [ "$RUNNER_OS" = macOS ]; then
             lib=libmodavd_extras.dylib
@@ -78,6 +78,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Test release metadata preparation
+        run: python3 -B -X utf8 -m unittest discover -s scripts -p test_component_release.py
       - name: Scan tracked files for private data
         shell: bash
         run: python3 -B -I -X utf8 scripts/privacy.py . --allowlist scripts/privacy-allowlist.json

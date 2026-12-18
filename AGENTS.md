@@ -11,7 +11,9 @@
 - `include/modavd_extras.h` 是对外的接口，`src/` 是库的实现，`shim/mumu_shim.c` 是 Windows 才有的兼容外壳 `external_renderer_ipc.dll`，`tests/` 是单元测试。
 - `build.ps1` 是 Windows 的构建入口，`CMakeLists.txt` 是各平台共用的构建文件（语言是 C11，不是 C++）。
 - `scripts/` 是仓库检查脚本，不是库的构建辅助：`privacy.py` 与 ModAVD 主仓逐字节相同，CI 会核对，要改先改 ModAVD 再原样同步过来；`privacy-allowlist.json` 是本仓库自己的。
-- `release/` 是发版时放的校验和与说明，`changelog.d/` 是更新说明的小文件（见 `changelog.d/README.md`），`NOTICE`、`LICENSE`、`COPYING` 记录许可证。
+- `release/` 只保留历史发版文件；新版本的校验和与说明由 CI 生成。
+- `.github/workflows/release.yml` 在组织仓库的 `main` 上手动发独立版本；带 `feat` 或 `remove` 改第二位，只有 `fix` / `change` 改第三位，第一位由维护者决定。
+- `changelog.d/` 是更新说明的小文件（见 `changelog.d/README.md`），`NOTICE`、`LICENSE`、`COPYING` 记录许可证。
 
 ## 改动的边界
 

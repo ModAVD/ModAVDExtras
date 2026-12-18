@@ -102,6 +102,12 @@ The unit tests need no emulator: they use a fake shared memory built in the same
 
 Measuring capture latency on a ModAVD instance and comparing it with the old shell is done by the maintainer on a local machine, and the result is written in the pull request.
 
+## Independent releases
+
+Starting with 1.0.0, ModAVDExtras versions no longer follow the full ModAVD package. First update the version in `CMakeLists.txt` in a PR: bump the minor number for any `feat` or `remove`, patch for `fix` or `change` only, and major only at a maintainer's direction.
+
+After merging into the organization repository's `main`, dispatch [Release](.github/workflows/release.yml) from Actions with the three-part version without `v` (for example, `1.0.0`). It must match CMake and be newer than every existing three-part tag. A final release is created only after Windows, Linux and macOS all build and pass tests. It includes the two Windows DLLs, the Linux SO, the macOS dylib, and a CI-generated `SHA256SUMS.txt`. Notes use new `changelog.d/` fragments since the previous tag; do not commit hashes or notes under `release/` or push tags by hand.
+
 ## License
 
 - The library is licensed under the GNU Lesser General Public License, version 3 or (at your option) any later version (LGPL-3.0-or-later).
