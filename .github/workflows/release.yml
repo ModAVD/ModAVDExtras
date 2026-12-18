@@ -1,16 +1,18 @@
 name: Release
 
 on:
+  push:
+    tags: ['v*']
   workflow_dispatch:
     inputs:
+      tag:
+        description: Existing vX.Y.Z tag (manual retry only)
+        required: true
+        type: string
       build_macos:
         description: Build the optional macOS library (disable if no runner is available)
         default: true
         type: boolean
-      version:
-        description: Component version, without v (example 1.0.0)
-        required: true
-        type: string
 
 permissions: {}
 
@@ -20,21 +22,32 @@ concurrency:
 
 jobs:
   check:
-    if: github.repository == 'ModAVD/ModAVDExtras'
+    if: github.repository == 'ModAVD/ModAVDExtras' && ((github.event_name == 'push' && github.event.created && !github.event.deleted) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+      commit: ${{ steps.tag.outputs.commit }}
+      previous: ${{ steps.tag.outputs.previous }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Checkout the triggering commit with main and tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: false
           fetch-depth: 0
-      - name: Validate release version and checkout
+          persist-credentials: false
+      - name: Verify the tag, source commit, and numeric release order
+        id: tag
         shell: bash
         env:
-          VERSION: ${{ inputs.version }}
-        run: python3 -X utf8 scripts/component_release.py "$VERSION" "$GITHUB_REF" "$GITHUB_SHA" --cmake CMakeLists.txt
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then args+=(--dispatch); fi
+          python3 -B -I -X utf8 scripts/tag_release.py check "$TAG" "$GITHUB_REF" "$GITHUB_SHA" --output "$GITHUB_OUTPUT" "${args[@]}"
 
   windows:
     if: github.repository == 'ModAVD/ModAVDExtras'
@@ -46,12 +59,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.check.outputs.commit }}
           persist-credentials: false
       - name: Build and test both Windows libraries
         shell: pwsh
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
-          cmake -S . -B build -A x64
+          cmake -S . -B build -A x64 "-DMODAVD_EXTRAS_VERSION=$env:VERSION"
           if ($LASTEXITCODE -ne 0) { throw 'configure failed' }
           cmake --build build --config Release
           if ($LASTEXITCODE -ne 0) { throw 'build failed' }
@@ -77,12 +93,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.check.outputs.commit }}
           persist-credentials: false
       - name: Build and test the platform library
         shell: bash
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
         run: |
           set -euo pipefail
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "-DMODAVD_EXTRAS_VERSION=$VERSION"
           cmake --build build
           ctest --test-dir build --output-on-failure
           mkdir artifacts
@@ -94,7 +113,7 @@ jobs:
           if-no-files-found: error
 
   macos:
-    if: github.repository == 'ModAVD/ModAVDExtras' && inputs.build_macos
+    if: github.repository == 'ModAVD/ModAVDExtras' && (github.event_name == 'push' || inputs.build_macos)
     needs: check
     runs-on: macos-15
     # Build runtime limit; it does not reserve a hosted runner.
@@ -105,12 +124,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.check.outputs.commit }}
           persist-credentials: false
       - name: Build and test the platform library
         shell: bash
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
         run: |
           set -euo pipefail
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "-DMODAVD_EXTRAS_VERSION=$VERSION"
           cmake --build build
           ctest --test-dir build --output-on-failure
           mkdir artifacts
@@ -126,7 +148,7 @@ jobs:
     if: >-
       !cancelled() && github.repository == 'ModAVD/ModAVDExtras' &&
       needs.windows.result == 'success' && needs.linux.result == 'success'
-    needs: [windows, linux, macos]
+    needs: [check, windows, linux, macos]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -134,6 +156,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.check.outputs.commit }}
           persist-credentials: false
           fetch-depth: 0
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -143,53 +166,26 @@ jobs:
       - name: Require Windows and Linux, then write notes and SHA256SUMS.txt
         shell: bash
         env:
-          VERSION: ${{ inputs.version }}
+          PREVIOUS: ${{ needs.check.outputs.previous }}
         run: |
           set -euo pipefail
-          python3 -X utf8 scripts/component_release.py "$VERSION" "$GITHUB_REF" "$GITHUB_SHA" \
-            --cmake CMakeLists.txt --artifacts "$RUNNER_TEMP/artifacts" \
+          python3 -X utf8 scripts/component_release.py --previous "$PREVIOUS" --artifacts "$RUNNER_TEMP/artifacts" \
             --dist "$RUNNER_TEMP/dist" --notes "$RUNNER_TEMP/notes.md"
-      - name: Publish the component release
+      - name: Publish from the existing validated tag and verify it again
         shell: bash
         env:
-          VERSION: ${{ inputs.version }}
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+          VERSION: ${{ needs.check.outputs.version }}
+          TARGET: ${{ needs.check.outputs.commit }}
         run: |
           set -euo pipefail
-          tag="v$VERSION"
-          # Refuse legacy drafts and recheck the remote tag before creating a release.
-          release_tags=$(gh api --paginate 'repos/ModAVD/ModAVDExtras/releases?per_page=100' --jq '.[].tag_name')
-          if grep -Fxq -- "$tag" <<< "$release_tags"; then
+          python3 -B -I -X utf8 scripts/tag_release.py verify-remote "$TAG" "$TARGET" --check-order
+          # Reject every existing Release for this tag, including drafts.
+          release_tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq -- "$TAG" <<< "$release_tags"; then
             echo "::error::Release already exists"; exit 1
           fi
-          existing=$(git ls-remote --tags --refs origin "refs/tags/$tag")
-          [[ -z "$existing" ]]
-          gh release create "$tag" --repo github.com/ModAVD/ModAVDExtras --target "$GITHUB_SHA" \
+          gh release create "$TAG" --repo "github.com/$GITHUB_REPOSITORY" --verify-tag \
             --title "ModAVDExtras $VERSION" --notes-file "$RUNNER_TEMP/notes.md" "$RUNNER_TEMP/dist/"*
-      - name: Verify the published tag points to the dispatch commit
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ inputs.version }}
-        run: |
-          set -euo pipefail
-          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          endpoint="repos/$GITHUB_REPOSITORY/git/ref/tags/v$VERSION"
-          for ((depth = 0; depth < 8; depth++)); do
-            object=$(gh api --hostname github.com "$endpoint" --jq '.object | [.type, .sha] | @tsv')
-            IFS=$'\t' read -r type sha <<< "$object"
-            [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
-            case "$type" in
-              commit)
-                if [[ "$sha" != "$GITHUB_SHA" ]]; then
-                  echo "Published tag v$VERSION does not point to the workflow commit." >&2
-                  exit 1
-                fi
-                exit 0
-                ;;
-              tag) endpoint="repos/$GITHUB_REPOSITORY/git/tags/$sha" ;;
-              *) break ;;
-            esac
-          done
-          echo "Published tag v$VERSION does not resolve to a commit." >&2
-          exit 1
+          python3 -B -I -X utf8 scripts/tag_release.py verify-remote "$TAG" "$TARGET"

@@ -79,7 +79,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Test release metadata preparation
-        run: python3 -B -X utf8 -m unittest discover -s scripts -p test_component_release.py
+        run: python3 -B -X utf8 -m unittest discover -s scripts -p "test_*.py"
       - name: Scan tracked files for private data
         shell: bash
         run: python3 -B -I -X utf8 scripts/privacy.py . --allowlist scripts/privacy-allowlist.json

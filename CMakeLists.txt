@@ -1,7 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
 # macOS: the oldest release the library loads on. Without it the build machine's SDK version is used.
 set(CMAKE_OSX_DEPLOYMENT_TARGET "12.0" CACHE STRING "Minimum macOS version")
-project(ModAVDExtras VERSION 1.0.0 LANGUAGES C)
+set(MODAVD_EXTRAS_VERSION "1.0.0" CACHE STRING "Development version; release CI overrides from the tag")
+project(ModAVDExtras VERSION ${MODAVD_EXTRAS_VERSION} LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -78,8 +79,13 @@ if(NOT WIN32)
 endif()
 
 if(WIN32)
+  enable_language(RC)
+  foreach(modavd_library modavd_extras external_renderer_ipc)
+    configure_file(src/version.rc.in "${CMAKE_CURRENT_BINARY_DIR}/${modavd_library}.rc" @ONLY)
+  endforeach()
+  target_sources(modavd_extras PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/modavd_extras.rc")
   # external_renderer_ipc.dll: the compatibility shell for MaaCore's MuMu path.
-  add_library(external_renderer_ipc SHARED shim/mumu_shim.c)
+  add_library(external_renderer_ipc SHARED shim/mumu_shim.c "${CMAKE_CURRENT_BINARY_DIR}/external_renderer_ipc.rc")
   target_link_libraries(external_renderer_ipc PRIVATE mx_core ws2_32)
   set_target_properties(external_renderer_ipc PROPERTIES PREFIX "")
 

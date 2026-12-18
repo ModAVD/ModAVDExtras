@@ -31,3 +31,7 @@ These are the rules of this repository.
 Pin third-party actions to a 40-character commit SHA. Do not use `pull_request_target` or self-hosted runners. A PR that changes a workflow is reviewed by someone else.
 
 `scripts/privacy.py` is byte for byte the same as in the ModAVD main repository, and CI checks this. When you change the scanner, change ModAVD first and then sync it here unchanged. `privacy-allowlist.json` is still maintained in this repository.
+
+## Releasing
+
+Follow the [release instructions](README.en.md#independent-releases): merge the changelog fragments, then push the new `vX.Y.Z` tag from the selected `main` commit (`git tag vX.Y.Z && git push origin vX.Y.Z`, with the actual version).

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Validate a dispatch version, and prepare component release metadata."""
+"""Prepare component release metadata for a validated tag."""
 
 from __future__ import annotations
 
@@ -33,43 +33,6 @@ HEADINGS = {
 
 def git(*args: str) -> str:
     return subprocess.check_output(["git", *args], encoding="utf-8").strip()
-
-
-def version_parts(version: str) -> tuple[int, ...]:
-    if not VERSION.fullmatch(version):
-        raise ValueError(f"Not a three-part numeric version: {version!r}")
-    return tuple(map(int, version.split(".")))
-
-
-def previous_tag(tags: list[str]) -> str | None:
-    numeric = [tag for tag in tags if tag.startswith("v") and VERSION.fullmatch(tag[1:])]
-    # Break ties deterministically if a legacy tag used leading zeroes.
-    return max(numeric, key=lambda tag: (version_parts(tag[1:]), tag), default=None)
-
-
-def check_release(
-    version: str, ref: str, expected_head: str, cmake_file: Path | None
-) -> str | None:
-    requested = version_parts(version)
-    if ref != "refs/heads/main":
-        raise ValueError("Dispatch the release on main.")
-    if not re.fullmatch(r"[a-f0-9]{40}", expected_head) or git("rev-parse", "HEAD") != expected_head:
-        raise ValueError("The checkout is not the triggering commit.")
-    tags = git("tag", "--list").splitlines()
-    tag = f"v{version}"
-    if tag in tags:
-        raise ValueError(f"Tag {tag} already exists.")
-    previous = previous_tag(tags)
-    if previous and requested <= version_parts(previous[1:]):
-        raise ValueError(f"{tag} must be greater than {previous}.")
-    if cmake_file is not None:
-        versions = re.findall(
-            r"(?m)^project\(ModAVDExtras VERSION ([0-9]+\.[0-9]+\.[0-9]+)(?=\s|\))",
-            cmake_file.read_text(encoding="utf-8"),
-        )
-        if versions != [version]:
-            raise ValueError(f"Expected a single project version {version} in {cmake_file}.")
-    return previous
 
 
 def release_notes(changelog: Path, previous_paths: set[str]) -> str:
@@ -136,16 +99,15 @@ def prepare_release_artifacts(artifacts: Path, dist: Path) -> bool:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("version")
-    parser.add_argument("ref")
-    parser.add_argument("sha")
-    parser.add_argument("--cmake", type=Path)
+    parser.add_argument("--previous", default="")
     parser.add_argument("--dist", type=Path)
     parser.add_argument("--artifacts", type=Path)
     parser.add_argument("--notes", type=Path)
     parser.add_argument("--asset", action="append", default=[])
     args = parser.parse_args()
-    previous = check_release(args.version, args.ref, args.sha, args.cmake)
+    previous = args.previous
+    if previous and (not previous.startswith("v") or not VERSION.fullmatch(previous[1:])):
+        parser.error("--previous must be an empty string or a numeric vX.Y.Z tag")
     if args.artifacts is not None and (args.dist is None or args.notes is None or args.asset):
         parser.error("--artifacts requires --dist and --notes and cannot be combined with --asset")
     has_macos = (

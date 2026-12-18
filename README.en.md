@@ -104,9 +104,17 @@ Measuring capture latency on a ModAVD instance and comparing it with the old she
 
 ## Independent releases
 
-Starting with 1.0.0, ModAVDExtras versions no longer follow the full ModAVD package. First update the version in `CMakeLists.txt` in a PR: bump the minor number for any `feat` or `remove`, patch for `fix` or `change` only, and major only at a maintainer's direction.
+Contributors with Write access can release by pushing a new `vX.Y.Z` tag on a merged commit of the organization repository's `main`. No version-bump PR is needed. Make sure all user-visible changes have bilingual `changelog.d/` fragments. Bump minor for an addition (`feat`) or removal (`remove`), patch for fixes (`fix`) or changes (`change`) only, and major only at the maintainer's direction.
 
-After merging into the organization repository's `main`, dispatch [Release](.github/workflows/release.yml) from Actions with the three-part version without `v` (for example, `1.0.0`). It must match CMake and be newer than every existing three-part tag. Windows and Linux must both build and pass tests. The macOS dylib is included when available; the notes say when it is missing. If no macOS runner is available, uncheck `build_macos` when dispatching to avoid the queue. A release includes the two Windows DLLs, the Linux SO, the optional macOS dylib, and a CI-generated `SHA256SUMS.txt`. Notes use new `changelog.d/` fragments since the previous tag; do not commit hashes or notes under `release/` or push tags by hand.
+Replace `vX.Y.Z` with the new version and run from the intended `main` commit, with `origin` pointing to the organization repository:
+
+```sh
+git tag vX.Y.Z && git push origin vX.Y.Z
+```
+
+Do not create a draft Release in the web UI to make the tag. CI accepts only tags on `main` history, uses the existing tag, and generates the notes added since the previous tag and `SHA256SUMS.txt`.
+
+The default CMake version is for development only; release CI supplies `MODAVD_EXTRAS_VERSION` from the tag. Windows and Linux remain required. If the optional macOS job cannot acquire a runner, cancel that release run and use Actions → Release → Run workflow on `main` with the existing unpublished tag and `build_macos=false`. The notes state when the dylib is absent.
 
 ## License
 
