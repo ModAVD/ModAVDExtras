@@ -6,11 +6,22 @@ from __future__ import annotations
 import argparse
 import hashlib
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
 
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+REQUIRED_ASSETS = {
+    "modavd_extras.dll": "release-windows",
+    "external_renderer_ipc.dll": "release-windows",
+    "libmodavd_extras.so": "release-ubuntu-24.04",
+}
+MACOS_ASSET = "libmodavd_extras.dylib"
+MISSING_MACOS_NOTE = (
+    "这一版没有附带 macOS 库（构建机不可用） / "
+    "This release does not include the macOS library (no build runner available)"
+)
 FRAGMENT = re.compile(r".+\.(feat|fix|change|remove)\.md")
 HEADINGS = {
     "feat": ("新增", "Added"),
@@ -106,6 +117,23 @@ def sum_assets(dist: Path, names: list[str] | None = None) -> None:
             sums.write(f"{digest}  {path.name}\n".encode("ascii"))
 
 
+def prepare_release_artifacts(artifacts: Path, dist: Path) -> bool:
+    """Stage exact trusted job outputs; return whether the optional dylib was included."""
+    sources = {name: artifacts / folder / name for name, folder in REQUIRED_ASSETS.items()}
+    macos = artifacts / "release-macos-15" / MACOS_ASSET
+    has_macos = macos.exists() or macos.is_symlink()
+    if has_macos:
+        sources[MACOS_ASSET] = macos
+    for name, source in sources.items():
+        if source.is_symlink() or not source.is_file() or source.stat().st_size == 0:
+            raise ValueError(f"Missing or invalid release artifact: {name}")
+    dist.mkdir()
+    for name, source in sources.items():
+        shutil.copyfile(source, dist / name)
+    sum_assets(dist, list(sources))
+    return has_macos
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version")
@@ -113,18 +141,27 @@ def main() -> None:
     parser.add_argument("sha")
     parser.add_argument("--cmake", type=Path)
     parser.add_argument("--dist", type=Path)
+    parser.add_argument("--artifacts", type=Path)
     parser.add_argument("--notes", type=Path)
     parser.add_argument("--asset", action="append", default=[])
     args = parser.parse_args()
     previous = check_release(args.version, args.ref, args.sha, args.cmake)
+    if args.artifacts is not None and (args.dist is None or args.notes is None or args.asset):
+        parser.error("--artifacts requires --dist and --notes and cannot be combined with --asset")
+    has_macos = (
+        prepare_release_artifacts(args.artifacts, args.dist) if args.artifacts is not None else True
+    )
     if args.notes is not None:
         previous_paths = (
             set(git("ls-tree", "-z", "--name-only", f"{previous}:changelog.d").rstrip("\0").split("\0"))
             if previous and git("ls-tree", "--name-only", previous, "changelog.d") == "changelog.d"
             else set()
         )
-        args.notes.write_bytes(release_notes(Path("changelog.d"), previous_paths).encode("utf-8"))
-    if args.dist is not None:
+        notes = release_notes(Path("changelog.d"), previous_paths)
+        if not has_macos:
+            notes = f"{MISSING_MACOS_NOTE}\n\n{notes}"
+        args.notes.write_bytes(notes.encode("utf-8"))
+    if args.dist is not None and args.artifacts is None:
         sum_assets(args.dist, args.asset or None)
 
 
