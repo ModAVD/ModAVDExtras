@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -89,6 +90,68 @@ class ComponentReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unexpected release assets"):
                 release.sum_assets(directory)
             self.assertFalse((directory / "SHA256SUMS.txt").exists())
+
+    def _stage_and_run_release(self, temp: str, *, macos: bool, missing: str | None = None):
+        p = Path(temp)
+        artifacts = p / "artifacts"
+        expected = dict(release.REQUIRED_ASSETS)
+        if macos:
+            expected[release.MACOS_ASSET] = "release-macos-15"
+        for name, folder in expected.items():
+            if name == missing:
+                continue
+            path = artifacts / folder / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(name.encode("ascii"))
+        dist = p / "dist"
+        notes = p / "notes.md"
+        sha = "a" * 40
+        args = [
+            "component_release.py", "1.0.0", "refs/heads/main", sha,
+            "--artifacts", str(artifacts), "--dist", str(dist), "--notes", str(notes),
+        ]
+        with (
+            mock.patch.object(sys, "argv", args),
+            mock.patch.object(release, "git", side_effect=[sha, ""]),
+            mock.patch.object(release, "release_notes", return_value="Fixture notes\n"),
+        ):
+            release.main()
+        return dist, notes.read_text(encoding="utf-8"), set(expected)
+
+    def test_release_without_mac_bundles_only_required_assets_and_notes_omission(self):
+        for macos in (False, True):
+            with self.subTest(macos=macos), tempfile.TemporaryDirectory() as temp:
+                dist, notes, names = self._stage_and_run_release(temp, macos=macos)
+                self.assertEqual(names | {"SHA256SUMS.txt"}, {p.name for p in dist.iterdir()})
+                self.assertEqual(
+                    "".join(f"{hashlib.sha256(n.encode('ascii')).hexdigest()}  {n}\n"
+                            for n in sorted(names)).encode("ascii"),
+                    (dist / "SHA256SUMS.txt").read_bytes(),
+                )
+                self.assertEqual(not macos, release.MISSING_MACOS_NOTE in notes)
+
+    def test_release_with_missing_required_artifact_fails_before_output(self):
+        for missing in release.REQUIRED_ASSETS:
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as temp:
+                with self.assertRaisesRegex(ValueError, "Missing or invalid release artifact:"):
+                    self._stage_and_run_release(temp, macos=True, missing=missing)
+                self.assertFalse((Path(temp) / "dist").exists())
+                self.assertFalse((Path(temp) / "notes.md").exists())
+
+    def test_present_but_empty_optional_asset_is_not_published(self):
+        with tempfile.TemporaryDirectory() as temp:
+            p = Path(temp)
+            artifacts = p / "artifacts"
+            for name, folder in release.REQUIRED_ASSETS.items():
+                path = artifacts / folder / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"fixture")
+            macos = artifacts / "release-macos-15" / release.MACOS_ASSET
+            macos.parent.mkdir()
+            macos.touch()
+            with self.assertRaisesRegex(ValueError, "libmodavd_extras"):
+                release.prepare_release_artifacts(artifacts, p / "dist")
+            self.assertFalse((p / "dist").exists())
 
 
 if __name__ == "__main__":

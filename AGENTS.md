@@ -12,7 +12,7 @@
 - `build.ps1` 是 Windows 的构建入口，`CMakeLists.txt` 是各平台共用的构建文件（语言是 C11，不是 C++）。
 - `scripts/` 是仓库检查脚本，不是库的构建辅助：`privacy.py` 与 ModAVD 主仓逐字节相同，CI 会核对，要改先改 ModAVD 再原样同步过来；`privacy-allowlist.json` 是本仓库自己的。
 - `release/` 只保留历史发版文件；新版本的校验和与说明由 CI 生成。
-- `.github/workflows/release.yml` 在组织仓库的 `main` 上手动发独立版本；带 `feat` 或 `remove` 改第二位，只有 `fix` / `change` 改第三位，第一位由维护者决定。
+- `.github/workflows/release.yml` 在组织仓库的 `main` 上手动发独立版本；带 `feat` 或 `remove` 改第二位，只有 `fix` / `change` 改第三位，第一位由维护者决定。Windows 和 Linux 必须成功；macOS 可以缺，发版说明需注明；没有可用构建机时可取消勾选 `build_macos`。
 - `changelog.d/` 是更新说明的小文件（见 `changelog.d/README.md`），`NOTICE`、`LICENSE`、`COPYING` 记录许可证。
 
 ## 改动的边界

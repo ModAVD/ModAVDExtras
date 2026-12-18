@@ -37,7 +37,7 @@
 - Windows：截图这套逻辑在 ModAVD 上已经用了一个多月，形式是下面的兼容外壳。
 - macOS（Apple Silicon）：11-09 有贡献者用官方 Emulator 37.2.13、API 35 ARM64 实测过截图。
 - Linux：能编，单元测试在 CI 上跑；还没有在模拟器上实测。
-- [Release](https://github.com/ModAVD/ModAVDExtras/releases) 从 v0.1.2 起带三个平台的库：Windows x64 的 `modavd_extras.dll`、macOS arm64 的 `libmodavd_extras.dylib`、Linux x64 的 `libmodavd_extras.so`，外壳 `external_renderer_ipc.dll` 只有 Windows 版。
+- [Release](https://github.com/ModAVD/ModAVDExtras/releases) 从 v0.1.2 起提供这些平台的库（个别版本可能不带 macOS）：Windows x64 的 `modavd_extras.dll`、macOS arm64 的 `libmodavd_extras.dylib`、Linux x64 的 `libmodavd_extras.so`，外壳 `external_renderer_ipc.dll` 只有 Windows 版。
 
 ## 接口
 
@@ -106,7 +106,7 @@ ctest --test-dir build --output-on-failure
 
 从 1.0.0 起，截图库的版本不再跟 ModAVD 整包。先在 PR 中更新 `CMakeLists.txt` 的版本：有 `feat` 或 `remove` 改第二位，只有 `fix` 或 `change` 改第三位，第一位由维护者决定。
 
-合进组织仓库的 `main` 后，在 Actions 中运行 [Release](.github/workflows/release.yml)，输入不带 `v` 的三段版本（例如 `1.0.0`）。流程要求版本和 CMake 一致、严格大于已有的三段数字标签；三个平台都编译并通过测试后才创建正式 Release。附件为 Windows 两个 DLL、Linux 的 SO、macOS 的 dylib 和 CI 生成的 `SHA256SUMS.txt`。说明从上次标签以来的新 `changelog.d/` 条目生成；不再往 `release/` 提交校验和或说明，也不手动推标签。
+合进组织仓库的 `main` 后，在 Actions 中运行 [Release](.github/workflows/release.yml)，输入不带 `v` 的三段版本（例如 `1.0.0`）。流程要求版本和 CMake 一致、严格大于已有的三段数字标签；Windows 和 Linux 都必须编译并通过测试。macOS 库有就随附，没有则在说明中注明；没有可用构建机时，可在发版界面取消勾选 `build_macos`，避免排队。附件为 Windows 两个 DLL、Linux 的 SO、可选的 macOS dylib 和 CI 生成的 `SHA256SUMS.txt`。说明从上次标签以来的新 `changelog.d/` 条目生成；不再往 `release/` 提交校验和或说明，也不手动推标签。
 
 ## 许可证
 

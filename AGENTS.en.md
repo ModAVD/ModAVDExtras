@@ -12,7 +12,7 @@ For the general rules (language, commit messages, attribution, privacy, how to t
 - `build.ps1` is the Windows build entry, and `CMakeLists.txt` is the build file shared by all platforms (the language is C11, not C++).
 - `scripts/` holds the repository check scripts, not build helpers for the library: `privacy.py` is byte for byte the same as in the main ModAVD repository and CI compares it; change it in ModAVD first and copy it here unchanged. `privacy-allowlist.json` belongs to this repository.
 - `release/` is historical only; CI produces checksums and notes for new releases.
-- Dispatch `.github/workflows/release.yml` on the organization's `main` to release an independent version. Bump minor for `feat` or `remove`, patch for `fix` / `change` only; maintainers decide major bumps.
+- Dispatch `.github/workflows/release.yml` on the organization's `main` to release an independent version. Bump minor for `feat` or `remove`, patch for `fix` / `change` only; maintainers decide major bumps. Windows and Linux must succeed; macOS can be omitted with a release note. Uncheck `build_macos` if no macOS runner is available.
 - `changelog.d/` holds the small release-note files (see `changelog.d/README.md`), and `NOTICE`, `LICENSE` and `COPYING` record the licenses.
 
 ## Boundaries

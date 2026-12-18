@@ -37,7 +37,7 @@ A C library that takes frames straight from a [ModAVD](https://github.com/ModAVD
 - Windows: this capture logic has been in use with ModAVD for over a month, in the form of the compatibility shell below.
 - macOS (Apple Silicon): on 9 November a contributor tested capture with the official Emulator 37.2.13 and API 35 ARM64.
 - Linux: it builds and the unit tests run in CI; it has not been tested on an emulator yet.
-- From v0.1.2 the [releases](https://github.com/ModAVD/ModAVDExtras/releases) carry the library for three platforms: `modavd_extras.dll` (Windows x64), `libmodavd_extras.dylib` (macOS arm64) and `libmodavd_extras.so` (Linux x64). The shell `external_renderer_ipc.dll` exists for Windows only.
+- From v0.1.2 the [releases](https://github.com/ModAVD/ModAVDExtras/releases) provide libraries for these platforms (some releases may omit macOS): `modavd_extras.dll` (Windows x64), `libmodavd_extras.dylib` (macOS arm64) and `libmodavd_extras.so` (Linux x64). The shell `external_renderer_ipc.dll` exists for Windows only.
 
 ## API
 
@@ -106,7 +106,7 @@ Measuring capture latency on a ModAVD instance and comparing it with the old she
 
 Starting with 1.0.0, ModAVDExtras versions no longer follow the full ModAVD package. First update the version in `CMakeLists.txt` in a PR: bump the minor number for any `feat` or `remove`, patch for `fix` or `change` only, and major only at a maintainer's direction.
 
-After merging into the organization repository's `main`, dispatch [Release](.github/workflows/release.yml) from Actions with the three-part version without `v` (for example, `1.0.0`). It must match CMake and be newer than every existing three-part tag. A final release is created only after Windows, Linux and macOS all build and pass tests. It includes the two Windows DLLs, the Linux SO, the macOS dylib, and a CI-generated `SHA256SUMS.txt`. Notes use new `changelog.d/` fragments since the previous tag; do not commit hashes or notes under `release/` or push tags by hand.
+After merging into the organization repository's `main`, dispatch [Release](.github/workflows/release.yml) from Actions with the three-part version without `v` (for example, `1.0.0`). It must match CMake and be newer than every existing three-part tag. Windows and Linux must both build and pass tests. The macOS dylib is included when available; the notes say when it is missing. If no macOS runner is available, uncheck `build_macos` when dispatching to avoid the queue. A release includes the two Windows DLLs, the Linux SO, the optional macOS dylib, and a CI-generated `SHA256SUMS.txt`. Notes use new `changelog.d/` fragments since the previous tag; do not commit hashes or notes under `release/` or push tags by hand.
 
 ## License
 
