@@ -104,9 +104,19 @@ ctest --test-dir build --output-on-failure
 
 ## 独立发版
 
-从 1.0.0 起，截图库的版本不再跟 ModAVD 整包。先在 PR 中更新 `CMakeLists.txt` 的版本：有 `feat` 或 `remove` 改第二位，只有 `fix` 或 `change` 改第三位，第一位由维护者决定。
+有写权限的人在组织仓库 `main` 的已合入提交上推新的 `vX.Y.Z` 标签就发版，不需要单独的改号 PR。发版前确认用户可见改动都带有 `changelog.d/` 中英说明。有新增（`feat`）或移除（`remove`）升第二位；只有修复（`fix`）或变更（`change`）升第三位；第一位只在维护者决定时升。
 
-合进组织仓库的 `main` 后，在 Actions 中运行 [Release](.github/workflows/release.yml)，输入不带 `v` 的三段版本（例如 `1.0.0`）。流程要求版本和 CMake 一致、严格大于已有的三段数字标签；Windows 和 Linux 都必须编译并通过测试。macOS 库有就随附，没有则在说明中注明；没有可用构建机时，可在发版界面取消勾选 `build_macos`，避免排队。附件为 Windows 两个 DLL、Linux 的 SO、可选的 macOS dylib 和 CI 生成的 `SHA256SUMS.txt`。说明从上次标签以来的新 `changelog.d/` 条目生成；不再往 `release/` 提交校验和或说明，也不手动推标签。
+下面用 `vX.Y.Z` 表示新版本；替换后，从要发布的 `main` 提交运行（`origin` 指向组织仓库）：
+
+```sh
+git tag vX.Y.Z && git push origin vX.Y.Z
+```
+
+不要在网页上建草稿 Release 来造标签。CI 只接受指向 `main` 历史的标签，发布时沿用该标签，自动生成上一个标签以来新增的公告和 `SHA256SUMS.txt`。
+
+`gh release create` 带附件时先建草稿再上传；若上传失败留下草稿，重跑前先删除草稿 Release，保留原 tag。
+
+CMake 默认版本只用于开发；CI 按标签传入 `MODAVD_EXTRAS_VERSION`。Windows 和 Linux 仍必须通过。若可选的 macOS 作业等不到构建机，取消那次发布，然后从 `main` 手动重跑 Release，填已有但未发布的标签，关闭 `build_macos`；没有 dylib 会写进公告。 本地复现正式 DLL 可用 `./build.ps1 -Version X.Y.Z`，填不带 `v` 的三段版本。
 
 ## 许可证
 

@@ -11,38 +11,6 @@ import component_release as release
 
 
 class ComponentReleaseTests(unittest.TestCase):
-    def test_numeric_tag_order_ignores_mirrors_and_legacy_tags(self):
-        names = ["v1.9.9", "upstream-v10.0.0", "ksu-src-v11.0.0", "v1.10.0", "v20.0.0-beta.1"]
-        self.assertEqual("v1.10.0", release.previous_tag(names))
-        self.assertIsNone(release.previous_tag(["v1", "upstream-v2.0.0"]))
-
-    def test_version_dispatch_checks(self):
-        sha = "a" * 40
-        with tempfile.TemporaryDirectory() as temp:
-            cmake = Path(temp) / "CMakeLists.txt"
-            cmake.write_text("project(ModAVDExtras VERSION 1.10.1 LANGUAGES C)\n", encoding="utf-8")
-            with mock.patch.object(release, "git", side_effect=[sha, "v1.9.9\nv1.10.0"]):
-                self.assertEqual("v1.10.0", release.check_release("1.10.1", "refs/heads/main", sha, cmake))
-            for invalid in ("v1.10.1", "1.2", "1.10.1\n", "1.2.3-beta"):
-                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "numeric"):
-                    release.check_release(invalid, "refs/heads/main", sha, cmake)
-            with self.assertRaisesRegex(ValueError, "on main"):
-                release.check_release("1.10.1", "refs/heads/topic", sha, cmake)
-            with mock.patch.object(release, "git", return_value="b" * 40):
-                with self.assertRaisesRegex(ValueError, "triggering commit"):
-                    release.check_release("1.10.1", "refs/heads/main", sha, cmake)
-            with mock.patch.object(release, "git", side_effect=[sha, "v1.10.1"]):
-                with self.assertRaisesRegex(ValueError, "already exists"):
-                    release.check_release("1.10.1", "refs/heads/main", sha, cmake)
-            with mock.patch.object(release, "git", side_effect=[sha, "v1.10.0"]):
-                with self.assertRaisesRegex(ValueError, "must be greater"):
-                    release.check_release("1.9.9", "refs/heads/main", sha, cmake)
-            with mock.patch.object(release, "git", side_effect=[sha, ""]):
-                with self.assertRaisesRegex(ValueError, "project version"):
-                    release.check_release("1.10.2", "refs/heads/main", sha, cmake)
-            with mock.patch.object(release, "git", side_effect=[sha, "upstream-v80.0.0"]):
-                self.assertIsNone(release.check_release("1.0.0", "refs/heads/main", sha, None))
-
     def test_notes_are_bilingual_and_only_include_new_paths(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
@@ -105,14 +73,12 @@ class ComponentReleaseTests(unittest.TestCase):
             path.write_bytes(name.encode("ascii"))
         dist = p / "dist"
         notes = p / "notes.md"
-        sha = "a" * 40
         args = [
-            "component_release.py", "1.0.0", "refs/heads/main", sha,
+            "component_release.py",
             "--artifacts", str(artifacts), "--dist", str(dist), "--notes", str(notes),
         ]
         with (
             mock.patch.object(sys, "argv", args),
-            mock.patch.object(release, "git", side_effect=[sha, ""]),
             mock.patch.object(release, "release_notes", return_value="Fixture notes\n"),
         ):
             release.main()
