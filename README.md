@@ -102,6 +102,12 @@ ctest --test-dir build --output-on-failure
 
 在 ModAVD 实例上量截图延迟、和旧外壳对比，由维护者在本机做，结果写在 PR 里。
 
+## 独立发版
+
+从 1.0.0 起，截图库的版本不再跟 ModAVD 整包。先在 PR 中更新 `CMakeLists.txt` 的版本：有 `feat` 或 `remove` 改第二位，只有 `fix` 或 `change` 改第三位，第一位由维护者决定。
+
+合进组织仓库的 `main` 后，在 Actions 中运行 [Release](.github/workflows/release.yml)，输入不带 `v` 的三段版本（例如 `1.0.0`）。流程要求版本和 CMake 一致、严格大于已有的三段数字标签；三个平台都编译并通过测试后才创建正式 Release。附件为 Windows 两个 DLL、Linux 的 SO、macOS 的 dylib 和 CI 生成的 `SHA256SUMS.txt`。说明从上次标签以来的新 `changelog.d/` 条目生成；不再往 `release/` 提交校验和或说明，也不手动推标签。
+
 ## 许可证
 
 - 本库按 GNU Lesser General Public License 第 3 版或（由你选择）任何更新的版本授权（LGPL-3.0-or-later）。
