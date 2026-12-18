@@ -44,8 +44,9 @@ class TagReleaseTest(unittest.TestCase):
         self.assertEqual(self.valid(sha=tag_object), (self.head, "v1.0.0"))
 
     def test_bad_format_and_wrong_ref(self):
-        with self.assertRaisesRegex(ValueError, "numeric"):
-            self.valid(tag="v1.1.0-rc")
+        for bad in ("v1.1.0-rc", "v01.4.1", "v1.04.1", "v1.4.01"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "numeric"):
+                self.valid(tag=bad)
         with self.assertRaisesRegex(ValueError, "triggering event"):
             self.valid(ref="refs/heads/main")
         with self.assertRaisesRegex(ValueError, "triggering event"):

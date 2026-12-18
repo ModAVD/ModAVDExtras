@@ -114,7 +114,9 @@ git tag vX.Y.Z && git push origin vX.Y.Z
 
 不要在网页上建草稿 Release 来造标签。CI 只接受指向 `main` 历史的标签，发布时沿用该标签，自动生成上一个标签以来新增的公告和 `SHA256SUMS.txt`。
 
-CMake 默认版本只用于开发；CI 按标签传入 `MODAVD_EXTRAS_VERSION`。Windows 和 Linux 仍必须通过。若可选的 macOS 作业等不到构建机，取消那次发布，然后从 `main` 手动重跑 Release，填已有但未发布的标签，关闭 `build_macos`；没有 dylib 会写进公告。
+`gh release create` 带附件时先建草稿再上传；若上传失败留下草稿，重跑前先删除草稿 Release，保留原 tag。
+
+CMake 默认版本只用于开发；CI 按标签传入 `MODAVD_EXTRAS_VERSION`。Windows 和 Linux 仍必须通过。若可选的 macOS 作业等不到构建机，取消那次发布，然后从 `main` 手动重跑 Release，填已有但未发布的标签，关闭 `build_macos`；没有 dylib 会写进公告。 本地复现正式 DLL 可用 `./build.ps1 -Version X.Y.Z`，填不带 `v` 的三段版本。
 
 ## 许可证
 

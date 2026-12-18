@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+")
+TAG = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 SHA = re.compile(r"[0-9a-f]{40}")
 ANDROID = "{http://schemas.android.com/apk/res/android}"
 

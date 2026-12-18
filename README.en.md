@@ -114,7 +114,9 @@ git tag vX.Y.Z && git push origin vX.Y.Z
 
 Do not create a draft Release in the web UI to make the tag. CI accepts only tags on `main` history, uses the existing tag, and generates the notes added since the previous tag and `SHA256SUMS.txt`.
 
-The default CMake version is for development only; release CI supplies `MODAVD_EXTRAS_VERSION` from the tag. Windows and Linux remain required. If the optional macOS job cannot acquire a runner, cancel that release run and use Actions → Release → Run workflow on `main` with the existing unpublished tag and `build_macos=false`. The notes state when the dylib is absent.
+`gh release create` first creates a draft while uploading assets. If an upload fails and leaves that draft behind, delete only the draft Release (keep the existing tag), then retry the workflow.
+
+The default CMake version is for development only; release CI supplies `MODAVD_EXTRAS_VERSION` from the tag. Windows and Linux remain required. If the optional macOS job cannot acquire a runner, cancel that release run and use Actions → Release → Run workflow on `main` with the existing unpublished tag and `build_macos=false`. The notes state when the dylib is absent. To reproduce a published version locally, set `./build.ps1 -Version X.Y.Z` to the numeric tag without `v`.
 
 ## License
 

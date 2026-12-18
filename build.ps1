@@ -5,6 +5,7 @@ param(
     [string]$CMake = 'cmake',
     [string]$Ninja = 'ninja',
     [ValidateSet('Release', 'Debug')][string]$Config = 'Release',
+    [ValidatePattern('\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z')][string]$Version,
     [switch]$NoTest
 )
 
@@ -19,8 +20,10 @@ $cmakePath = (Get-Command $CMake -ErrorAction Stop).Source
 
 $build = Join-Path $Out 'build'
 New-Item -ItemType Directory -Force $build | Out-Null
+# Clear an older cached override for a subsequent default development build.
+$versionArgs = if ($Version) { "-DMODAVD_EXTRAS_VERSION=$Version" } else { '-UMODAVD_EXTRAS_VERSION' }
 $steps = @(
-    "`"$cmakePath`" -S `"$PSScriptRoot`" -B `"$build`" -G Ninja -DCMAKE_MAKE_PROGRAM=`"$ninjaPath`" -DCMAKE_BUILD_TYPE=$Config",
+    "`"$cmakePath`" -S `"$PSScriptRoot`" -B `"$build`" -G Ninja -DCMAKE_MAKE_PROGRAM=`"$ninjaPath`" -DCMAKE_BUILD_TYPE=$Config $versionArgs",
     "`"$cmakePath`" --build `"$build`""
 )
 if (-not $NoTest) { $steps += "ctest --test-dir `"$build`" --output-on-failure" }
