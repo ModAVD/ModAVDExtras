@@ -86,12 +86,12 @@ static int watch_emulator(struct modavd_instance* h, unsigned long pid)
     return MODAVD_OK;
 }
 
-/* block: wait for a running callback to return. Only without shm_lock held,
- * since the callback takes it. */
-static void unwatch_emulator(struct modavd_instance* h, int block)
+/* Waits for a running callback to return. Not with shm_lock held while the
+ * callback may still want it. */
+static void unwatch_emulator(struct modavd_instance* h)
 {
     if (h->emu_wait) {
-        UnregisterWaitEx((HANDLE)h->emu_wait, block ? INVALID_HANDLE_VALUE : NULL);
+        UnregisterWaitEx((HANDLE)h->emu_wait, INVALID_HANDLE_VALUE);
         h->emu_wait = NULL;
     }
     if (h->emu_process) {
@@ -110,8 +110,10 @@ static void reattach(struct modavd_instance* h)
     }
     h->reattach_ms = now;
     /* The old wait has fired (that is what dropped the mapping) and its
-     * callback is done with the lock, so this does not need to block. */
-    unwatch_emulator(h, 0);
+     * callback has given the lock back, so waiting for it to return cannot
+     * deadlock. It has to be waited for: modavd_close() no longer knows of it,
+     * and a caller may free the library right after closing. */
+    unwatch_emulator(h);
     unsigned long pid = mx_console_owner_pid(h->console_port);
     if (!pid) {
         return;
@@ -274,7 +276,7 @@ void modavd_close(modavd_handle h)
     }
 #ifdef _WIN32
     /* Waits for a running emulator_exited() before the handle goes away. */
-    unwatch_emulator(h, 1);
+    unwatch_emulator(h);
 #endif
     /* Lifts the contacts this handle left down. */
     mx_input_destroy(h->input);
