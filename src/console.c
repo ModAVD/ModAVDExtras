@@ -21,6 +21,7 @@ typedef SOCKET mx_socket;
 #define MX_BAD_SOCKET INVALID_SOCKET
 #define mx_close_socket closesocket
 #else
+#include <errno.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -65,14 +66,53 @@ static void read_auth_token(char* buf, size_t cap)
     buf[strcspn(buf, "\r\n")] = '\0';
 }
 
+static int last_socket_error(void)
+{
+#ifdef _WIN32
+    return WSAGetLastError();
+#else
+    return errno;
+#endif
+}
+
+static int is_timeout(int err)
+{
+#ifdef _WIN32
+    return err == WSAETIMEDOUT;
+#else
+    return err == EAGAIN || err == EWOULDBLOCK;
+#endif
+}
+
+/* Writes why there was no answer: err is 0 when the other side closed the
+ * connection, else the socket error. Never put the command in the log: it may
+ * hold text the user typed. */
+static void log_no_reply(int level, int port, const char* to, int err)
+{
+    if (err == 0) {
+        mx_log(level, "console %d: connected, but it closed the connection without answering %s", port, to);
+    }
+    else if (is_timeout(err)) {
+        mx_log(level, "console %d: connected, but no answer to %s in time (the emulator is stalled or crashing)", port,
+               to);
+    }
+    else {
+        mx_log(level, "console %d: connected, but the connection broke before the answer to %s (error %d)", port, to,
+               err);
+    }
+}
+
 /* Reads until a line "OK" (returns 1) or a line starting with "KO" (returns 0).
- * Returns -1 on a socket error, a timeout or an overlong reply. */
-static int read_until_ok(mx_socket s, char* buf, int cap)
+ * Returns -1 on a socket error, a timeout, a closed connection (*err = 0) or an
+ * overlong reply. */
+static int read_until_ok(mx_socket s, char* buf, int cap, int* err)
 {
     int len = 0;
+    *err = 0;
     for (;;) {
         int n = (int)recv(s, buf + len, cap - 1 - len, 0);
         if (n <= 0) {
+            *err = n < 0 ? last_socket_error() : 0;
             return -1;
         }
         len += n;
@@ -84,6 +124,11 @@ static int read_until_ok(mx_socket s, char* buf, int cap)
             return 0;
         }
         if (len >= cap - 1) {
+#ifdef _WIN32
+            *err = WSAEMSGSIZE;
+#else
+            *err = EMSGSIZE;
+#endif
             return -1;
         }
     }
@@ -102,6 +147,7 @@ static int send_line(mx_socket s, const char* line)
 int mx_console_open(int port, int timeout_ms, mx_console* c)
 {
     c->sock = (intptr_t)MX_BAD_SOCKET;
+    c->port = port;
     char token[256];
     read_auth_token(token, sizeof(token));
 
@@ -135,19 +181,38 @@ int mx_console_open(int port, int timeout_ms, mx_console* c)
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     char buf[4096];
     int rc = MODAVD_OK;
-    if (connect(s, (struct sockaddr*)&addr, sizeof(addr)) != 0 || read_until_ok(s, buf, sizeof(buf)) != 1) {
-#ifdef _WIN32
-        int err = WSAGetLastError();
-#else
-        int err = 0;
-#endif
-        mx_log(MODAVD_LOG_WARN, "console %d connect failed (%d)", port, err);
+    int err = 0;
+    if (connect(s, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+        mx_log(MODAVD_LOG_WARN, "console %d: cannot connect, no emulator listens there (error %d)", port,
+               last_socket_error());
         rc = MODAVD_E_NOT_FOUND;
     }
-    else if (token[0]) {
+    else {
+        int r = read_until_ok(s, buf, sizeof(buf), &err);
+        if (r < 0) {
+            log_no_reply(MODAVD_LOG_WARN, port, "the connection", err);
+            rc = MODAVD_E_NO_REPLY;
+        }
+        else if (r == 0) {
+            mx_log(MODAVD_LOG_WARN, "console %d refused the connection", port);
+            rc = MODAVD_E_IO;
+        }
+    }
+    if (rc == MODAVD_OK && token[0]) {
         char auth[300];
         snprintf(auth, sizeof(auth), "auth %s", token);
-        if (send_line(s, auth) != 0 || read_until_ok(s, buf, sizeof(buf)) != 1) {
+        int r = -1;
+        if (send_line(s, auth) != 0) {
+            err = last_socket_error();
+        }
+        else {
+            r = read_until_ok(s, buf, sizeof(buf), &err);
+        }
+        if (r < 0) {
+            log_no_reply(MODAVD_LOG_WARN, port, "auth", err);
+            rc = MODAVD_E_NO_REPLY;
+        }
+        else if (r == 0) {
             mx_log(MODAVD_LOG_WARN, "console %d auth failed", port);
             rc = MODAVD_E_IO;
         }
@@ -173,15 +238,20 @@ int mx_console_query(mx_console* c, const char* command, char* reply, size_t cap
     }
     mx_socket s = (mx_socket)c->sock;
     char buf[4096];
+    int err = 0;
+    int r = -1;
     if (send_line(s, command) != 0) {
-        mx_console_close(c);
-        return MODAVD_E_NOT_FOUND;
+        err = last_socket_error();
     }
-    int r = read_until_ok(s, buf, sizeof(buf));
+    else {
+        r = read_until_ok(s, buf, sizeof(buf), &err);
+    }
     if (r < 0) {
-        /* The emulator went away or stopped answering: the session is unusable. */
+        /* The emulator went away or stopped answering: the session is unusable.
+         * Only a note: the caller may reconnect and succeed. */
+        log_no_reply(MODAVD_LOG_INFO, c->port, "a command", err);
         mx_console_close(c);
-        return MODAVD_E_NOT_FOUND;
+        return MODAVD_E_NO_REPLY;
     }
     if (cap) {
         snprintf(reply, cap, "%s", buf);

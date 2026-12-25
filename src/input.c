@@ -115,11 +115,12 @@ static int query_locked(struct mx_input* in, const char* command, char* reply, s
             in->key_cmd = 0; /* maybe another emulator now */
         }
         int rc = mx_console_query(&in->console, command, reply, cap);
-        if (rc != MODAVD_E_NOT_FOUND) {
+        if (rc != MODAVD_E_NO_REPLY) {
             return rc;
         }
     }
-    return MODAVD_E_NOT_FOUND;
+    mx_log(MODAVD_LOG_WARN, "console %d: no answer to a command, also after reconnecting", in->port);
+    return MODAVD_E_NO_REPLY;
 }
 
 static int send_locked(struct mx_input* in, const char* command)
@@ -453,7 +454,7 @@ static int key_command_locked(struct mx_input* in)
     /* Without arguments it presses nothing: the usage if the command is there, "bad sub-command" if not. */
     char reply[512];
     int rc = query_locked(in, "event key", reply, sizeof(reply));
-    if (rc == MODAVD_E_NOT_FOUND) {
+    if (rc == MODAVD_E_NOT_FOUND || rc == MODAVD_E_NO_REPLY) {
         return rc;
     }
     in->key_cmd = strstr(reply, "usage: event key") ? 1 : -1;
@@ -465,7 +466,7 @@ static int ime_ready_locked(struct mx_input* in)
 {
     char reply[512];
     int rc = query_locked(in, "ime status", reply, sizeof(reply));
-    if (rc == MODAVD_E_NOT_FOUND) {
+    if (rc == MODAVD_E_NOT_FOUND || rc == MODAVD_E_NO_REPLY) {
         return rc;
     }
     return rc == MODAVD_OK && strstr(reply, "connected=1") && strstr(reply, "active=1");

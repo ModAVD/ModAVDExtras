@@ -18,5 +18,6 @@ int mx_console_command(int port, const char* command, int timeout_ms)
     rc = mx_console_send(&c, command);
     mx_log(MODAVD_LOG_INFO, "console %d %s -> %s", port, command, rc == MODAVD_OK ? "OK" : "fail");
     mx_console_close(&c);
+    /* Also without an answer: the command was sent and may still take effect. */
     return rc == MODAVD_OK ? MODAVD_OK : MODAVD_E_IO;
 }

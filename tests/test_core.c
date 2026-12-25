@@ -60,6 +60,8 @@ static void test_version_and_errors(void)
     CHECK(strlen(modavd_version_string()) > 0);
     CHECK(strcmp(modavd_strerror(MODAVD_OK), "ok") == 0);
     CHECK(modavd_strerror(-1234) != NULL);
+    CHECK(strcmp(modavd_strerror(MODAVD_E_NO_REPLY), modavd_strerror(MODAVD_E_NOT_FOUND)) != 0);
+    CHECK(strcmp(modavd_strerror(MODAVD_E_NO_REPLY), modavd_strerror(-1234)) != 0);
     CHECK_EQ(modavd_capabilities(NULL), 0);
     CHECK_EQ(modavd_console_port(NULL), MODAVD_E_INVALID);
 }
@@ -88,12 +90,12 @@ static void test_open_errors(void)
     CHECK_EQ(modavd_open(&p, &h), MODAVD_E_NOT_READY);
 
     /* No frame, and no console to start it: normally nothing listens here (NOT_FOUND);
-     * if something unrelated does, it will not answer like a console (NOT_READY). */
+     * if something unrelated does, it will not answer like a console (NO_REPLY or NOT_READY). */
     p.flags = 0;
     p.console_port = 65020;
     p.timeout_ms = 200;
     int rc = modavd_open(&p, &h);
-    CHECK(rc == MODAVD_E_NOT_FOUND || rc == MODAVD_E_NOT_READY);
+    CHECK(rc == MODAVD_E_NOT_FOUND || rc == MODAVD_E_NO_REPLY || rc == MODAVD_E_NOT_READY);
     CHECK(h == NULL);
 }
 

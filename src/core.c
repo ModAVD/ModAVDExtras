@@ -147,6 +147,7 @@ const char* modavd_strerror(int err)
     case MODAVD_E_BUFFER: return "buffer too small";
     case MODAVD_E_IO: return "system call failed";
     case MODAVD_E_UNSUPPORTED: return "not supported";
+    case MODAVD_E_NO_REPLY: return "connected to the emulator console, but it did not answer";
     default: return "unknown error";
     }
 }
@@ -212,8 +213,8 @@ int modavd_open(const modavd_open_params* params, modavd_handle* out)
     if (rc == MODAVD_E_NOT_READY && !(params->flags & MODAVD_OPEN_NO_START)) {
 #ifdef _WIN32
         int console = mx_console_command(port, "screenrecord webrtc start", 3000);
-        if (console == MODAVD_E_NOT_FOUND) {
-            return MODAVD_E_NOT_FOUND;
+        if (console == MODAVD_E_NOT_FOUND || console == MODAVD_E_NO_REPLY) {
+            return console;
         }
 #endif
         for (int waited = 0; rc == MODAVD_E_NOT_READY && waited < timeout_ms; waited += 50) {

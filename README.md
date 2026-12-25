@@ -29,6 +29,7 @@
   - 按键（`modavd_key`，安卓 KEYCODE）按的是模拟器键盘上的键，返回、主页、多任务这些也在内。要模拟器的控制台有 `event key`（比 ModAVD 0.40 新的模拟器，`MODAVD_CAP_KEY`）；更旧的模拟器上只有能打出字符的键和编辑框里的编辑键可用。
   - 文字（`modavd_input_text`，UTF-8）：编辑框有焦点、ModAVD 的宿主输入法在用时，原样交给编辑框，任意语言；否则 ASCII 用键盘打。两样都不满足时返回 `MODAVD_E_UNSUPPORTED`，什么都不打。
 - 库**不自己退回 adb**：出错时返回错误码，让调用方按自己的规则换别的办法。
+- 控制台出问题时分两种（接口版本 4）：`MODAVD_E_NOT_FOUND` 是端口连不上，模拟器没在运行；`MODAVD_E_NO_REPLY` 是连上了但没有回应，模拟器卡住了，或者正在崩溃退出。以前这两种都是 `MODAVD_E_NOT_FOUND`。原因也写进 `modavd_set_log()` 的日志。
 - 只依赖系统库：Windows 上是 `KERNEL32`、`WS2_32`，C 运行库静态链接；POSIX 上是 `shm_open`、`mmap` 和套接字。
 
 ## 状态
@@ -65,7 +66,7 @@ if (modavd_open(&p, &h) == MODAVD_OK) {
 - 所有函数返回 `MODAVD_OK`（0）或负的 `MODAVD_E_*`。
 - Linux、macOS 上 `modavd_open` 默认先经控制台开流（`screenrecord webrtc start`），所以控制台要连得上、鉴权要能过；模拟器退出后旧的共享内存可能还在，不开流会拿到上次的旧画面。确定映射属于当前实例而且已经在开流的，可以带 `MODAVD_OPEN_NO_START` 跳过控制台。
 - 结构体开头是 `size`，以后加字段不破坏旧的调用方。
-- `modavd_api_version()` 每加一个函数就加一，函数从不删。`modavd_capabilities()` 说明这个实例能做哪些事。
+- `modavd_api_version()` 每加一个函数或错误码就加一，函数从不删。`modavd_capabilities()` 说明这个实例能做哪些事。
 - `modavd_frame_info` 里有帧号和时间戳：调用方可以据此跳过重复帧，也能分清「画面没变」和「模拟器卡住」。
 
 ## 兼容外壳 external_renderer_ipc.dll
