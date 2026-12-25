@@ -1,4 +1,4 @@
-# ModAVDExtras: a screen capture library for automation frameworks on ModAVD
+# ModAVDExtras: the screen capture and input library for ModAVD
 
 [简体中文](README.md) | **English**
 
@@ -13,31 +13,34 @@
 
 ## What this is
 
-A C library that takes frames straight from a [ModAVD](https://github.com/ModAVD/ModAVD) instance and clicks on the host side, without adb. It is meant for automation frameworks such as MAA (MaaCore) and MaaFramework.
+A C library that takes frames straight from a [ModAVD](https://github.com/ModAVD/ModAVD) instance and clicks, presses keys and types on the host side, without adb. It is meant for automation frameworks; MAA (from v6.23.0) and MaaFramework already use it. If you use MAA, set it up as in [Connect MAA to ModAVD](https://modavd.github.io/en/guide/maa).
 
-- Frames come from the emulator's own shared memory: after `screenrecord webrtc start` (or the launch option `-share-vid`), the emulator writes every frame into a shared memory region named after its console port.
+- Frames come from the emulator's own shared memory. The ModAVD manager starts instances with the launch option `-share-vid`, and the emulator writes every frame into a shared memory region named after its console port.
   - The region is `SHM_videmulator<port>` on Windows and `videmulator<port>` on Linux and macOS.
   - It holds a 24-byte header (width, height, fps, frame number, timestamp) followed by BGRA pixels.
 - The library:
   - finds the instance's console port from an adb address;
-  - turns shared memory on through the console when it is off;
+  - turns shared memory on with the console command `screenrecord webrtc start` when it is off (ModAVD's new engine does not have this command and relies on the launch option);
   - copies out a frame and converts it to the format the caller asks for;
   - copies again if a new frame was being written during the copy;
   - tells the caller whether capture is usable right now.
 - Clicks go through the emulator console's `event send` as standard multi-touch events (slot, tracking id, position, pressure) to the emulator's own virtual touch screen. Android sees fingers on the screen, as with a click in the emulator window; these are not events injected by an app, and nothing has to be installed in the guest. Up to 10 contacts.
 - Keys and text go through the console too (API version 3):
-  - A key (`modavd_key`, Android KEYCODE) presses a key of the emulator's keyboard, BACK, HOME and APP_SWITCH included. This needs the console's `event key` (emulators newer than ModAVD 0.40, `MODAVD_CAP_KEY`); on older emulators only the keys that type a character and the editing keys of a focused text field work.
-  - Text (`modavd_input_text`, UTF-8): when a text field has focus and ModAVD's host input method is active, the text is handed to the field as is, in any language; otherwise ASCII is typed on the keyboard. When neither is possible it returns `MODAVD_E_UNSUPPORTED` and types nothing.
+  - Keys (`modavd_key`, Android KEYCODE): when the console has the command `event key` (`MODAVD_CAP_KEY`), this presses a key of the emulator's keyboard, BACK, HOME and APP_SWITCH included. ModAVD's new engine does not have this command; only the keys that type a character work there.
+  - Text (`modavd_input_text`, UTF-8): when the console has the command `ime`, a text field has focus and ModAVD's host input method is active, the text is handed to the field as is, in any language; otherwise ASCII is typed on the keyboard. When neither is possible it returns `MODAVD_E_UNSUPPORTED` and types nothing. ModAVD's new engine does not have the `ime` command, so only ASCII can be typed there.
 - The library **never falls back to adb by itself**: on failure it returns an error code and the caller switches to another method by its own rules.
 - It depends only on system libraries: `KERNEL32` and `WS2_32` on Windows, with the C runtime linked statically; `shm_open`, `mmap` and sockets on POSIX.
 
 ## Status
 
 - Capture (API version 1), touch (API version 2, `MODAVD_CAP_TOUCH`), keys and text (API version 3, `MODAVD_CAP_KEY`, `MODAVD_CAP_TEXT`).
-- Windows: this capture logic has been in use with ModAVD for over a month, in the form of the compatibility shell below.
-- macOS (Apple Silicon): on 9 November a contributor tested capture with the official Emulator 37.2.13 and API 35 ARM64.
-- Linux: it builds and the unit tests run in CI; it has not been tested on an emulator yet.
-- From v0.1.2 the [releases](https://github.com/ModAVD/ModAVDExtras/releases) provide libraries for these platforms (some releases may omit macOS): `modavd_extras.dll` (Windows x64), `libmodavd_extras.dylib` (macOS arm64) and `libmodavd_extras.so` (Linux x64). The shell `external_renderer_ipc.dll` exists for Windows only.
+- The libraries for each platform are in the [releases](https://github.com/ModAVD/ModAVDExtras/releases):
+
+| Platform | Files | State |
+|---|---|---|
+| Windows x64 | `modavd_extras.dll`, the compatibility shell `external_renderer_ipc.dll` | Included in the ModAVD package; MAA and MaaFramework use it directly |
+| macOS arm64 | `libmodavd_extras.dylib` | Optional build, missing from some releases; capture was tested with the official Android Emulator |
+| Linux x64 | `libmodavd_extras.so` | Only built and unit-tested in CI |
 
 ## API
 
@@ -63,20 +66,20 @@ if (modavd_open(&p, &h) == MODAVD_OK) {
 ```
 
 - Every function returns `MODAVD_OK` (0) or a negative `MODAVD_E_*`.
-- On Linux and macOS, `modavd_open` starts the stream through the console by default (`screenrecord webrtc start`), so the console must be reachable and authentication must pass. After the emulator exits, an old shared memory region may remain, and without starting the stream you would get the previous frame. If you know the mapping belongs to the current instance and the stream is already on, pass `MODAVD_OPEN_NO_START` to skip the console.
+- On Linux and macOS, `modavd_open` starts the stream through the console by default (`screenrecord webrtc start`), so the console must be reachable and authentication must pass. After the emulator exits, an old shared memory region may remain, and without starting the stream you would get the previous frame. If you know the mapping belongs to the current instance and the stream is already on, pass `MODAVD_OPEN_NO_START` to skip the console. ModAVD's new engine does not have this command, so pass the flag there.
 - Structs begin with `size`, so fields can be added later without breaking old callers.
 - `modavd_api_version()` goes up by one with every function added, and functions are never removed. `modavd_capabilities()` tells what this instance can do.
 - `modavd_frame_info` carries the frame number and timestamp: callers can skip duplicate frames and tell "the picture did not change" from "the emulator is stuck".
 
 ## Compatibility shell external_renderer_ipc.dll
 
-MaaCore versions that do not know ModAVD can only capture through the MuMu path: they load `shell\sdk\external_renderer_ipc.dll` from the MuMu install directory and look up four functions by name: `nemu_connect`, `nemu_disconnect`, `nemu_get_display_id` and `nemu_capture_display`.
+For MAA before v6.23.0 and other tools that only know MuMu's screenshot interface. These tools load `shell\sdk\external_renderer_ipc.dll` from the MuMu install directory and look up four functions by name: `nemu_connect`, `nemu_disconnect`, `nemu_get_display_id` and `nemu_capture_display`.
 
 - The same-named DLL built from this repository exports those four functions and uses the same capture code inside (linked statically, no dependency on `modavd_extras.dll`).
-- It exports no input functions, so MaaCore still clicks with MaaTouch.
-- This is how AUTO-MAS lets MAA use ModAVD today: put this DLL in a directory, give that directory to MAA as the MuMu install path, and enter the console port as the instance number. The shell replaces `res/avdshim` in the AUTO-MAS repository, with the same behavior.
-- The instance number can also be ModAVD's own number (0-9). When the shell sits in `<ModAVD root>\mumu-shim\shell\sdk\`, the console port is worked out from `portBase` in the root's `mas-avd.json` (20000 if absent) as `portBase + 10 x number`.
-- Once MaaCore has its own way to connect to ModAVD, this shell goes away.
+- It exports no input functions. Clicks use the tool's own way; MAA uses MaaTouch.
+- The ModAVD package has it in `<ModAVD root>\mumu-shim\shell\sdk\`. In the tool, set the MuMu install path to `<ModAVD root>\mumu-shim` and enter the console port as the instance number.
+- The instance number can also be ModAVD's own number (0-9). The shell works out the console port from `portBase` in the root's `mas-avd.json` (20000 if absent) as `portBase + 10 x number`.
+- For MAA step by step, see [Older MAA: set it up as MuMu](https://modavd.github.io/en/guide/maa#mumu).
 
 It works on Windows only.
 
@@ -100,7 +103,7 @@ ctest --test-dir build --output-on-failure
 
 The unit tests need no emulator: they use a fake shared memory built in the same format, and test format conversion, error semantics and address parsing. On Windows the compatibility shell is tested too: it is loaded the way MaaCore loads it, the functions are looked up by name, and a frame is captured.
 
-Measuring capture latency on a ModAVD instance and comparing it with the old shell is done by the maintainer on a local machine, and the result is written in the pull request.
+Measuring capture latency on a ModAVD instance is done by the maintainer on a local machine, and the result is written in the pull request.
 
 ## Independent releases
 
