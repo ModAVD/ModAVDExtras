@@ -90,19 +90,23 @@ void mx_shm_close(mx_shm* shm);
 /* Sends one command to the emulator console on 127.0.0.1:port, after the
  * auth command when ~/.emulator_console_auth_token is not empty.
  * MODAVD_OK: the console answered OK. MODAVD_E_NOT_FOUND: could not connect.
- * MODAVD_E_IO: auth failed, the command answered KO, or a timeout. */
+ * MODAVD_E_NO_REPLY: connected, but no greeting or no answer to auth, so the
+ * command was not sent. MODAVD_E_IO: auth failed, or the command answered KO or
+ * not in time (it may still take effect). */
 int mx_console_command(int port, const char* command, int timeout_ms);
 
 /* A console session kept open across commands. sock is the platform socket,
  * -1 (INVALID_SOCKET) when closed. */
 typedef struct mx_console {
     intptr_t sock;
+    int port; /* for the log */
 } mx_console;
 
 /* Connects and authenticates. MODAVD_OK, MODAVD_E_NOT_FOUND (could not
- * connect) or MODAVD_E_IO (auth failed). timeout_ms bounds each reply. */
+ * connect), MODAVD_E_NO_REPLY (connected, but no answer) or MODAVD_E_IO (auth
+ * failed). timeout_ms bounds each reply. */
 int mx_console_open(int port, int timeout_ms, mx_console* c);
-/* MODAVD_OK, MODAVD_E_IO (the console answered KO) or MODAVD_E_NOT_FOUND
+/* MODAVD_OK, MODAVD_E_IO (the console answered KO) or MODAVD_E_NO_REPLY
  * (the session broke; it is closed and may be opened again). */
 int mx_console_send(mx_console* c, const char* command);
 /* mx_console_send() that also copies what the console answered (the lines up

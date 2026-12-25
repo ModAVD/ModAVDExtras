@@ -29,6 +29,7 @@ A C library that takes frames straight from a [ModAVD](https://github.com/ModAVD
   - A key (`modavd_key`, Android KEYCODE) presses a key of the emulator's keyboard, BACK, HOME and APP_SWITCH included. This needs the console's `event key` (emulators newer than ModAVD 0.40, `MODAVD_CAP_KEY`); on older emulators only the keys that type a character and the editing keys of a focused text field work.
   - Text (`modavd_input_text`, UTF-8): when a text field has focus and ModAVD's host input method is active, the text is handed to the field as is, in any language; otherwise ASCII is typed on the keyboard. When neither is possible it returns `MODAVD_E_UNSUPPORTED` and types nothing.
 - The library **never falls back to adb by itself**: on failure it returns an error code and the caller switches to another method by its own rules.
+- Console problems come as two codes (API version 4): `MODAVD_E_NOT_FOUND` means the port cannot be connected to, so the emulator is not running; `MODAVD_E_NO_REPLY` means it connected but got no answer, so the emulator is stalled or crashing right now. Both used to be `MODAVD_E_NOT_FOUND`. The reason also goes to the `modavd_set_log()` log.
 - It depends only on system libraries: `KERNEL32` and `WS2_32` on Windows, with the C runtime linked statically; `shm_open`, `mmap` and sockets on POSIX.
 
 ## Status
@@ -65,7 +66,7 @@ if (modavd_open(&p, &h) == MODAVD_OK) {
 - Every function returns `MODAVD_OK` (0) or a negative `MODAVD_E_*`.
 - On Linux and macOS, `modavd_open` starts the stream through the console by default (`screenrecord webrtc start`), so the console must be reachable and authentication must pass. After the emulator exits, an old shared memory region may remain, and without starting the stream you would get the previous frame. If you know the mapping belongs to the current instance and the stream is already on, pass `MODAVD_OPEN_NO_START` to skip the console.
 - Structs begin with `size`, so fields can be added later without breaking old callers.
-- `modavd_api_version()` goes up by one with every function added, and functions are never removed. `modavd_capabilities()` tells what this instance can do.
+- `modavd_api_version()` goes up by one with every function or error code added, and functions are never removed. `modavd_capabilities()` tells what this instance can do.
 - `modavd_frame_info` carries the frame number and timestamp: callers can skip duplicate frames and tell "the picture did not change" from "the emulator is stuck".
 
 ## Compatibility shell external_renderer_ipc.dll

@@ -1,7 +1,8 @@
 /*
  * Touch input against a fake emulator console: the commands sent for each
  * action, coordinate scaling, reconnecting after the console drops, lifting
- * contacts on close, and the auth line.
+ * contacts on close, the auth line, and telling a console that does not answer
+ * from one that is not there.
  *
  * Copyright 2026 qiyinxi
  * SPDX-License-Identifier: LGPL-3.0-or-later
@@ -81,11 +82,26 @@ static struct {
     char lines[MAX_LINES][256];
     volatile int count;
     volatile int connections;
-    volatile int drop_next; /* close without replying to the next command */
+    volatile int drop_next; /* close without replying to the next command, this many times */
+    volatile int mute;      /* take connections and read, but never answer (MUTE_*) */
     volatile int stop;
     volatile int event_key;  /* the console has "event key" */
     volatile int ime_active; /* "ime status": the host input method is connected and a text field has the focus */
 } g_con;
+
+/* MUTE_ALL: not even the greeting, as when the whole emulator process is stopped.
+ * MUTE_LINES: the greeting, then nothing. */
+enum { MUTE_NONE = 0, MUTE_ALL = 1, MUTE_LINES = 2 };
+
+/* What the library logged. */
+static char g_log[8192];
+
+static void log_sink(int level, const char* msg, void* user)
+{
+    (void)user;
+    size_t used = strlen(g_log);
+    snprintf(g_log + used, sizeof(g_log) - used, "%d %s\n", level, msg);
+}
 
 static void record(const char* line)
 {
@@ -103,7 +119,9 @@ static void record(const char* line)
 static void serve_client(sock_t c)
 {
     static const char kBanner[] = "Android Console: fake\r\nOK\r\n";
-    send(c, kBanner, (int)strlen(kBanner), 0);
+    if (g_con.mute != MUTE_ALL) {
+        send(c, kBanner, (int)strlen(kBanner), 0);
+    }
     char buf[2048];
     int len = 0;
     for (;;) {
@@ -125,8 +143,11 @@ static void serve_client(sock_t c)
             if (quit) {
                 return;
             }
+            if (g_con.mute) {
+                continue;
+            }
             if (drop) {
-                g_con.drop_next = 0;
+                g_con.drop_next = g_con.drop_next - 1;
                 return;
             }
             const char* reply = "OK\r\n";
@@ -536,6 +557,79 @@ static void test_keys_new_emulator(void)
     stop_console();
 }
 
+/* The console port takes connections but nothing answers, as while a crashing
+ * emulator writes its dump: MODAVD_E_NO_REPLY after exactly one reconnect.
+ * Nothing listening at all stays MODAVD_E_NOT_FOUND. */
+static void test_no_reply(void)
+{
+    fake_frame f;
+    modavd_handle h = open_fake(&f);
+    if (!h) {
+        return;
+    }
+    modavd_set_log(log_sink, NULL);
+    CHECK_EQ(modavd_touch_down(h, 0, 0, 1, 1, 0), MODAVD_OK);
+    CHECK_EQ(modavd_touch_up(h, 0, 0), MODAVD_OK);
+    CHECK_EQ(g_con.connections, 1);
+    CHECK_STR(g_log, "");
+
+    /* the emulator stops in the middle of a session */
+    g_con.mute = MUTE_ALL;
+    CHECK_EQ(modavd_touch_down(h, 0, 0, 1, 1, 0), MODAVD_E_NO_REPLY);
+    CHECK_EQ(g_con.connections, 2);
+    CHECK(strstr(g_log, "no answer to a command in time") != NULL);
+    CHECK(strstr(g_log, "no answer to the connection in time") != NULL);
+    CHECK(strstr(g_log, "cannot connect") == NULL);
+
+    /* it greets, but does not answer auth; the log never holds the token */
+    g_log[0] = '\0';
+    g_con.mute = MUTE_LINES;
+    CHECK_EQ(modavd_touch_down(h, 0, 0, 1, 1, 0), MODAVD_E_NO_REPLY);
+    CHECK_EQ(g_con.connections, 3);
+    CHECK(strstr(g_log, "no answer to auth in time") != NULL);
+    CHECK(strstr(g_log, "secret") == NULL);
+
+    /* keys and text say the same */
+    CHECK_EQ(modavd_key(h, 0, 4, 1), MODAVD_E_NO_REPLY);
+    CHECK_EQ(modavd_input_text(h, "a"), MODAVD_E_NO_REPLY);
+
+    /* it answers again: the same handle goes on, and the failed press left nothing down */
+    g_con.mute = MUTE_NONE;
+    CHECK_EQ(modavd_touch_move(h, 0, 0, 1, 1, 0), MODAVD_E_INVALID);
+    CHECK_EQ(modavd_touch_down(h, 0, 0, 1, 1, 0), MODAVD_OK);
+    CHECK_EQ(modavd_touch_up(h, 0, 0), MODAVD_OK);
+
+    /* it closes every session instead of answering */
+    g_log[0] = '\0';
+    int connections = g_con.connections;
+    g_con.drop_next = 2;
+    CHECK_EQ(modavd_touch_down(h, 0, 0, 1, 1, 0), MODAVD_E_NO_REPLY);
+    CHECK_EQ(g_con.connections, connections + 1);
+    CHECK(strstr(g_log, "also after reconnecting") != NULL);
+    CHECK(strstr(g_log, "event send") == NULL);
+
+    /* opening an instance whose console does not answer */
+    g_con.mute = MUTE_ALL;
+    modavd_open_params p;
+    memset(&p, 0, sizeof(p));
+    p.size = sizeof(p);
+    p.console_port = g_con.port;
+    p.timeout_ms = 100;
+    fake_frame_destroy(&f);
+    modavd_handle second = NULL;
+    modavd_close(h); /* it holds the mapping */
+    CHECK_EQ(modavd_open(&p, &second), MODAVD_E_NO_REPLY);
+    CHECK(second == NULL);
+
+    /* nothing listens any more */
+    g_con.mute = MUTE_NONE;
+    stop_console();
+    g_log[0] = '\0';
+    CHECK_EQ(modavd_open(&p, &second), MODAVD_E_NOT_FOUND);
+    CHECK(strstr(g_log, "cannot connect") != NULL);
+    modavd_set_log(NULL, NULL);
+}
+
 int main(void)
 {
 #ifdef _WIN32
@@ -547,6 +641,7 @@ int main(void)
     test_key_and_text_commands();
     test_keys_and_text_old_emulator();
     test_keys_new_emulator();
+    test_no_reply();
 #ifdef _WIN32
     WSACleanup();
 #endif

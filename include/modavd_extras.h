@@ -39,21 +39,24 @@ extern "C" {
 
 /* Bumped whenever a function or field is added, or a declared one starts to work.
  * Nothing is ever removed.
- * 1: capture. 2: touch (modavd_touch_*). 3: keys and text (modavd_key, modavd_input_text). */
-#define MODAVD_API_VERSION 3
+ * 1: capture. 2: touch (modavd_touch_*). 3: keys and text (modavd_key, modavd_input_text).
+ * 4: MODAVD_E_NO_REPLY, which was part of MODAVD_E_NOT_FOUND before. */
+#define MODAVD_API_VERSION 4
 
 typedef struct modavd_instance* modavd_handle;
 
 enum {
     MODAVD_OK = 0,
     MODAVD_E_INVALID = -1,     /* bad argument */
-    MODAVD_E_NOT_FOUND = -2,   /* nothing answers on that console port */
+    MODAVD_E_NOT_FOUND = -2,   /* cannot connect to that console port: no emulator listens there */
     MODAVD_E_NOT_READY = -3,   /* frame sharing is off, no frame was composed yet, or (capture) new frames
                                   kept arriving during the copy: try again */
     MODAVD_E_RESIZED = -4,     /* the shared frame no longer fits the mapping: close and reopen */
     MODAVD_E_BUFFER = -5,      /* buffer too small; the frame info says how big it must be */
     MODAVD_E_IO = -6,          /* an OS call failed */
     MODAVD_E_UNSUPPORTED = -7, /* not in this version, on this platform or for this display */
+    MODAVD_E_NO_REPLY = -8,    /* API version 4: connected to the console port, but no answer came in time or the
+                                  connection was closed: the emulator is stalled, or crashing right now */
 };
 
 /* modavd_capabilities() */
@@ -139,10 +142,12 @@ MODAVD_API int modavd_parse_console_port(const char* adb_address);
  * On Windows the handle holds the mapping only while the emulator listening on
  * the console port runs: when it exits the mapping is released, so the next
  * emulator on the port can share frames at its own size (ModAVD/ModAVD#210).
- * MODAVD_E_NOT_FOUND: frame sharing is off and nothing answers on the console
+ * MODAVD_E_NOT_FOUND: frame sharing is off and nothing listens on the console
  *                     port; on Windows also a region with no emulator on the
  *                     port (left over, held by another program; unless
  *                     MODAVD_OPEN_NO_START is set).
+ * MODAVD_E_NO_REPLY: the console port took the connection, but the greeting or
+ *                     the answer to auth did not come.
  * MODAVD_E_NOT_READY: the console answered (or MODAVD_OPEN_NO_START is set) but
  *                     frame sharing did not come up in time. */
 MODAVD_API int modavd_open(const modavd_open_params* params, modavd_handle* out);
@@ -179,8 +184,10 @@ MODAVD_API int modavd_capture(modavd_handle h, int display, uint32_t format, uin
  * - touch_move on a contact that is not down: MODAVD_E_INVALID.
  * - touch_up on a contact that is not down sends nothing and returns MODAVD_OK.
  * MODAVD_E_NOT_READY: no frame was published yet, so the display size is unknown.
- * MODAVD_E_NOT_FOUND: the console does not answer. MODAVD_E_IO: auth failed or
- * the console refused the command. */
+ * MODAVD_E_NOT_FOUND: cannot connect to the console: the emulator is not running.
+ * MODAVD_E_NO_REPLY: connected, but the console did not answer, also after
+ * reconnecting once; the touch may or may not have arrived. MODAVD_E_IO: auth
+ * failed or the console refused the command. Keys and text return the same. */
 MODAVD_API int modavd_touch_down(modavd_handle h, int display, int contact, int x, int y, int pressure);
 MODAVD_API int modavd_touch_move(modavd_handle h, int display, int contact, int x, int y, int pressure);
 MODAVD_API int modavd_touch_up(modavd_handle h, int display, int contact);
