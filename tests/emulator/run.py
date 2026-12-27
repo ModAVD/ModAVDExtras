@@ -284,10 +284,60 @@ def pixel_diagnostics(actual, expected, w, h):
             stats.append({"different": sum(d != 0 for d in changes),
                           "max": max(changes), "mean": sum(changes)/len(changes)})
         log(f"pixel diagnostic {name}: {stats}")
+    positions = []
+    outside_gradient = 0
+    xs, ys = {}, {}
+    for i, (a, b) in enumerate(zip(actual, expected)):
+        if a == b:
+            continue
+        x, y = (i//4) % w, (i//4)//w
+        in_gradient = (4 <= y < h-4 and 2*w//3 <= x < (w-(12 if y < 12 or y >= h-12 else 4)))
+        outside_gradient += not in_gradient
+        xs[x] = xs.get(x, 0)+1
+        ys[y] = ys.get(y, 0)+1
+        if len(positions) < 24:
+            positions.append((x, y, i%4, a, b, in_gradient))
+    log(f"mismatched channels outside gradient={outside_gradient}; highest x counts={sorted(xs.items(), key=lambda p:-p[1])[:12]}; highest y counts={sorted(ys.items(),key=lambda p:-p[1])[:12]}")
+    log(f"first differing (x,y,channel,actual,expected,in-gradient): {positions}")
     for x, y in ((0,0), (w-1,0), (0,h-1), (w-1,h-1), (w//6,h//2),
                  (w//2,h//2), (5*w//6,h//2)):
         i = 4*(y*w+x)
         log(f"pixel ({x},{y}) actual={list(actual[i:i+4])} expected={list(expected[i:i+4])}")
+
+
+def sync_markers(actual, expected, w, h):
+    # Readiness is distinct from pixel acceptance: the app has appeared and
+    # all four marker interiors identify its phase. Every pixel is checked
+    # immediately afterwards, not just these anchors.
+    for x, y in ((6, 6), (w-7, 6), (6, h-7), (w-7, h-7),
+                 (w//6, h//2), (w//2, h//2)):
+        i = 4*(y*w+x)
+        if actual[i:i+4] != expected[i:i+4]:
+            return False
+    return True
+
+
+def capture_layout(lib, handle, w, h):
+    def ready():
+        info = FrameInfo(C.sizeof(FrameInfo))
+        rc = lib.capture_(handle, 0, RGBA, 0, None, 0, C.byref(info))
+        if rc == NOT_READY:
+            return None
+        check(rc == OK, f"capture layout returned {rc}")
+        check((info.width, info.height, info.stride, info.format) == (w, h, w*4, RGBA),
+              f"capture layout {info.width}x{info.height} stride={info.stride}")
+        check(info.timestamp_us > 0, "capture layout timestamp absent")
+        return info
+    return poll(ready, 20, "shared capture layout unavailable")
+
+
+def capture_geometry(lib, w, h, label):
+    handle = lib.open()
+    try:
+        info = capture_layout(lib, handle, w, h)
+        record(label, width=w, height=h, frame=info.frame_number, timestamp_nonzero=True)
+    finally:
+        lib.close_(handle)
 
 
 def wait_frame(lib, handle, w, h, valid):
@@ -299,7 +349,7 @@ def wait_frame(lib, handle, w, h, valid):
         result = lib.capture(handle, RGBA, 0, w, h, transient=True)
         if result is None:
             counts[0] += 1
-        elif any(pixel_error(result[1], candidate, RGBA, False, w, h) is not None for candidate in valid):
+        elif any(sync_markers(result[1], candidate, w, h) for candidate in valid):
             return result
         else:
             counts[1] += 1
@@ -318,17 +368,21 @@ def wait_frame(lib, handle, w, h, valid):
     return result
 
 
-def static_capture(lib, guest, phase=0, landscape=False):
-    w, h = guest.show(phase=phase, landscape=landscape)
+def static_capture(lib, guest, phase=0, landscape=False, geometry=None):
+    w, h = geometry or guest.show(phase=phase, landscape=landscape)
     rgba = pattern(w, h, phase)
     # Independent guest API validates the app actually displayed the intended pixels.
     # Wait for the first freshly drawn frame, then compare exactly; no guessed color tolerance.
     poll(lambda: True if get_guest_frame(w, h) == rgba else None, 15, "guest bitmap differs from intended pattern")
     handle = lib.open()
     try:
-        wait_frame(lib, handle, w, h, (rgba,))
+        _, shared = wait_frame(lib, handle, w, h, (rgba,))
         frames = []
         pixel_errors = []
+        conversion_errors = []
+        source_error = pixel_error(shared, rgba, RGBA, False, w, h)
+        if source_error is None:
+            pixel_diagnostics(shared, rgba, w, h)
         for fmt in (BGRA, BGR, RGBA):
             for flag in (0, BOTTOM_UP):
                 probe = FrameInfo(C.sizeof(FrameInfo))
@@ -338,10 +392,19 @@ def static_capture(lib, guest, phase=0, landscape=False):
                       f"size probe failed rc={rc}")
                 info, actual = lib.capture(handle, fmt, flag, w, h)
                 expected = formatted(rgba, fmt, bool(flag), w, h)
-                pixel_errors.append(assert_pixels(actual, expected, fmt, bool(flag), w, h, f"{fmt}/{flag}"))
+                # Exact same shared producer bytes must be rearranged, irrespective
+                # of the renderer's own quantization. Compare the app oracle separately.
+                converted = formatted(shared, fmt, bool(flag), w, h)
+                if actual != converted:
+                    conversion_errors.append(f"{fmt}/{flag}")
+                pixel_errors.append(pixel_error(actual, expected, fmt, bool(flag), w, h))
                 frames.append(info.frame_number)
         record("static-six-formats", width=w, height=h, phase=phase, landscape=landscape,
-               comparisons=6, pixels_each=w*h, gradient_channel_errors=pixel_errors, frames=frames)
+               comparisons=6, pixels_each=w*h, gradient_channel_errors=pixel_errors, frames=frames,
+               exact_conversion_failures=conversion_errors, shared_reference_error=source_error)
+        check(not conversion_errors, f"shared bytes conversion mismatch: {conversion_errors}")
+        check(source_error is not None and all(e is not None for e in pixel_errors),
+              "shared readback differed from guest pattern beyond strictly bounded gradient error")
         if MUTATE and not REDS:
             mutation_check("pixels", lambda: assert_pixels(
                 lib.capture(handle, RGBA, BOTTOM_UP, w, h)[1], rgba, RGBA, False, w, h, "wrong row orientation"))
@@ -421,7 +484,7 @@ def input_check(lib, guest):
     slots = {}
     positions = {}
     try:
-        wait_frame(lib, handle, w, h, (pattern(w, h, 0),))
+        capture_layout(lib, handle, w, h)
         caps = lib.capabilities_(handle)
         check(caps == 1 | 2 | 8, f"stock emulator capabilities={caps:#x}, expected screen/touch/text without event key")
         check(lib.key_(handle, 0, 3, 1) == UNSUPPORTED, "stock HOME must be unsupported")
@@ -587,29 +650,48 @@ def main():
           "this E2E is for GitHub-hosted Linux CI only")
     lib = Library(Path(sys.argv[1]).resolve())
     guest = Guest()
+    failures = []
     emu = None
+
+    def case(name, fn):
+        try:
+            return fn()
+        except OracleFailure as exc:
+            failures.append(name)
+            record("failed-" + name, error=str(exc))
+            return None
+
     try:
         emu = Emulator("extras-small", "portrait")
         emu.boot()
-        w, h = static_capture(lib, guest)
-        dynamic_capture(lib, guest)
-        lw, lh = static_capture(lib, guest, phase=1, landscape=True)
-        check((lw, lh) == (h, w), "landscape did not swap dimensions")
-        input_check(lib, guest)
+        w, h = guest.show()
+        case("portrait-pixels", lambda: static_capture(lib, guest, geometry=(w,h)))
+        case("dynamic-pixels", lambda: dynamic_capture(lib, guest))
+        lw, lh = guest.show(phase=1, landscape=True)
+        case("landscape-size", lambda: check((lw,lh) == (h,w), "landscape did not swap dimensions"))
+        case("landscape-pixels", lambda: static_capture(lib, guest, phase=1, landscape=True, geometry=(lw,lh)))
+        case("input", lambda: input_check(lib, guest))
+        (OUT / "guest-portrait.log").write_bytes(adb("logcat", "-d", "-s", "ExtrasProbe:I", "-v", "raw"))
         emu.stop()
-        after_exit(lib, False)
+        case("normal-exit", lambda: after_exit(lib, False))
         emu = Emulator("extras-large", "resized")
         emu.boot()
-        rw, rh = static_capture(lib, guest, phase=1)
-        check(rw > w and rh > h, "physical resolution did not increase")
-        record("reopened-after-resize", before=[w, h], after=[rw, rh])
+        rw, rh = guest.show(phase=1)
+        case("increased-size", lambda: check(rw>w and rh>h, "physical resolution did not increase"))
+        case("reopened-after-resize", lambda: capture_geometry(lib, rw, rh, "reopened-after-resize"))
+        case("resized-pixels", lambda: static_capture(lib, guest, phase=1, geometry=(rw,rh)))
+        (OUT / "guest-resized.log").write_bytes(adb("logcat", "-d", "-s", "ExtrasProbe:I", "-v", "raw"))
         emu.stop(killed=True)
-        after_exit(lib, True)
+        case("hard-kill-exit", lambda: after_exit(lib, True))
         emu = Emulator("extras-large", "restarted")
         emu.boot()
-        check(static_capture(lib, guest, phase=0) == (rw, rh), "restart size changed")
-        record("reopened-after-hard-kill", size=[rw, rh], new_pattern=True)
+        nw, nh = guest.show(phase=0)
+        case("restart-size", lambda: check((nw,nh)==(rw,rh), "restart size changed"))
+        case("reopened-after-hard-kill", lambda: capture_geometry(lib, nw, nh, "reopened-after-hard-kill"))
+        case("restarted-pixels", lambda: static_capture(lib, guest, phase=0, geometry=(nw,nh)))
+        (OUT / "guest-restarted.log").write_bytes(adb("logcat", "-d", "-s", "ExtrasProbe:I", "-v", "raw"))
         emu.stop()
+        check(not failures, f"failed scenarios: {failures}")
         if MUTATE:
             check(set(REDS) == {"pixels", "input", "lifecycle"}, f"missing mutant receipts: {REDS}")
             raise SystemExit("Deliberately failing CI after all three wrong-result mutations were detected")
