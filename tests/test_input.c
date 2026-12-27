@@ -655,11 +655,14 @@ static void test_no_reply(void)
     modavd_set_log(NULL, NULL);
 }
 
-#ifndef _WIN32
 /* One shared handle, independent capture, contact and key users; each worker
  * reports privately and the main thread observes results only after join. */
 typedef struct parallel_arg { modavd_handle handle; unsigned kind; int failed; } parallel_arg;
+#ifdef _WIN32
+static DWORD WINAPI parallel_call(LPVOID arg)
+#else
 static void* parallel_call(void* arg)
+#endif
 {
     parallel_arg* a=arg;
     for (int i=0;i<16;++i) {
@@ -683,7 +686,7 @@ static void* parallel_call(void* arg)
         }
         if (a->failed) break;
     }
-    return NULL;
+    return 0;
 }
 static void test_parallel_callers(void)
 {
@@ -693,15 +696,29 @@ static void test_parallel_callers(void)
     g_con.segmented=1;
     g_con.event_key=1;
     CHECK(modavd_capabilities(h)&MODAVD_CAP_KEY);
+#ifdef _WIN32
+    HANDLE threads[3];
+#else
     pthread_t threads[3];
+#endif
     parallel_arg args[3];
     unsigned n=0;
     for (;n<3;++n) {
-        args[n]=(parallel_arg){h,n,0};
+        args[n].handle=h; args[n].kind=n; args[n].failed=0;
+#ifdef _WIN32
+        threads[n]=CreateThread(NULL,0,parallel_call,&args[n],0,NULL);
+        if (!threads[n]) { ++g_failures; break; }
+#else
         if (pthread_create(&threads[n],NULL,parallel_call,&args[n])) { ++g_failures; break; }
+#endif
     }
     for (unsigned j=0;j<n;++j) {
+#ifdef _WIN32
+        CHECK_EQ(WaitForSingleObject(threads[j],INFINITE),WAIT_OBJECT_0);
+        CloseHandle(threads[j]);
+#else
         CHECK_EQ(pthread_join(threads[j],NULL),0);
+#endif
         CHECK_EQ(args[j].failed,0);
     }
     modavd_close(h);
@@ -718,7 +735,6 @@ static void test_parallel_callers(void)
     CHECK_EQ(downs,16); CHECK_EQ(ups,16); CHECK_EQ(keydowns,16); CHECK_EQ(keyups,16);
     fake_frame_destroy(&f);
 }
-#endif
 
 int main(void)
 {
@@ -732,9 +748,7 @@ int main(void)
     test_keys_and_text_old_emulator();
     test_keys_new_emulator();
     test_no_reply();
-#ifndef _WIN32
     test_parallel_callers();
-#endif
 #ifdef _WIN32
     WSACleanup();
 #endif

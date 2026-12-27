@@ -106,7 +106,7 @@ ctest --test-dir build --output-on-failure
 
 在 ModAVD 实例上量截图延迟由维护者在本机做，结果写在 PR 里。
 
-PR CI 在 Linux ASan/UBSan、Linux TSan 和 MSVC ASan 下运行全套测试。Linux ARM64 将向量转换（包括尾段和未对齐缓冲区）与独立逐像素参考逐字节比较。检查器只用于单独的 CI 构建目录。
+PR CI 在 Linux ASan/UBSan、Linux TSan 和 MSVC ASan 下运行全套测试。Linux ARM64 将向量转换（包括尾段和未对齐缓冲区）与独立逐像素参考逐字节比较。检查器只用于单独的 CI 构建目录。另测有界的合法帧、UTF-8 往返、并发截图与输入、生产者更换和句柄生命周期。各平台与最新正式版附件比较导出项；Linux 用旧头文件编译客户端，在新库上开共享帧并核对像素。
 
 ## 独立发版
 
