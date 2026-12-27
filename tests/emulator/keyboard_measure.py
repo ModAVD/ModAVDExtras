@@ -71,7 +71,7 @@ def load_status(row, loaded):
 
 
 class KeyboardGuest:
-    def __init__(self, loaded):
+    def __init__(self, loaded, warmup_attempts=20):
         self.token = f"pacing-{time.monotonic_ns()}"
         self.request_id = 0
         self.loaded = loaded
@@ -85,7 +85,7 @@ class KeyboardGuest:
         # This neither sends text nor discards any measured sample.
         if loaded:
             consecutive = 0
-            for attempt in range(20):
+            for attempt in range(warmup_attempts):
                 self.receipt("reset", -1)
                 time.sleep(1)
                 row = self.receipt("snapshot", -1)
@@ -222,8 +222,13 @@ def main():
     try:
         emu.boot()
         completion = CompletionLog()
-        for loaded in ((True,) if args.mode == "old-gap" else (False, True)):
-            guest = KeyboardGuest(loaded)
+        # Use the same idle-first boot order as the original matrix even for
+        # the negative: starting busy workers immediately after cold boot
+        # failed the declared utilization prerequisite before sending text.
+        # Keep every idle sample, followed by every loaded sample; allow the
+        # negative a longer bounded warmup for actual CPU availability.
+        for loaded in (False, True):
+            guest = KeyboardGuest(loaded, warmup_attempts=80 if args.mode == "old-gap" else 20)
             handle = lib.open()
             try:
                 rows = [measure_one(lib, handle, guest, completion, sample, 512) for sample in range(20)]
@@ -246,7 +251,8 @@ def main():
     check(all(group["samples"] == group["valid_load_samples"] for group in summaries),
           "measurement did not establish the requested idle or two-CPU loaded condition")
     if args.mode == "old-gap":
-        check(summaries[0]["valid_load_loss_samples"] > 0, "old-gap negative control did not reproduce loss at measured load")
+        busy = next(g for g in summaries if g["loaded"] and g["length"] == 512)
+        check(busy["valid_load_loss_samples"] > 0, "old-gap negative control did not reproduce loss at measured load")
         raise SystemExit("EXPECTED NEGATIVE: old 4 ms pacing returned OK with wrong guest text under load")
     if args.mode == "require-exact":
         check(all(g["samples"] == g["exact_samples"] for g in summaries), "keyboard pacing lost or corrupted text")
