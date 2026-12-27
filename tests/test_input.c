@@ -44,6 +44,15 @@ static void sleep_ms(int ms)
 }
 #endif
 
+#ifndef _WIN32
+#include <stdatomic.h>
+typedef atomic_int test_flag;
+static pthread_t server_thread;
+#else
+typedef volatile int test_flag;
+static HANDLE server_thread;
+#endif
+
 static int g_failures;
 
 #define CHECK(cond)                                                                                                   \
@@ -74,19 +83,22 @@ static int g_failures;
 
 /* ---- a fake console: replies OK to every line, records what it got ---- */
 
-#define MAX_LINES 64
+#define MAX_LINES 96
 
 static struct {
     sock_t listener;
     int port;
     char lines[MAX_LINES][256];
-    volatile int count;
-    volatile int connections;
-    volatile int drop_next; /* close without replying to the next command, this many times */
-    volatile int mute;      /* take connections and read, but never answer (MUTE_*) */
-    volatile int stop;
-    volatile int event_key;  /* the console has "event key" */
-    volatile int ime_active; /* "ime status": the host input method is connected and a text field has the focus */
+    test_flag count;
+    test_flag connections;
+    test_flag drop_next; /* close without replying to the next command, this many times */
+    test_flag segmented;
+    test_flag mute;      /* take connections and read, but never answer (MUTE_*) */
+    test_flag stop;
+    test_flag event_key;  /* the console has "event key" */
+    test_flag bad_token; /* answer KO to "auth" */
+    test_flag refuse;    /* answer KO to everything but "auth" and the two questions below */
+    test_flag ime_active; /* "ime status": the host input method is connected and a text field has the focus */
 } g_con;
 
 /* MUTE_ALL: not even the greeting, as when the whole emulator process is stopped.
@@ -116,11 +128,24 @@ static void record(const char* line)
     }
 }
 
+/* Exercise line reassembly with ordinary successful protocol responses. */
+static void send_reply(sock_t c, const char* text)
+{
+    size_t len = strlen(text), pos = 0;
+    while (pos < len) {
+        int bytes = (int)(len - pos);
+        if (g_con.segmented && bytes > 3) bytes = 3;
+        int sent = (int)send(c, text + pos, bytes, 0);
+        if (sent <= 0) return;
+        pos += (size_t)sent;
+    }
+}
+
 static void serve_client(sock_t c)
 {
     static const char kBanner[] = "Android Console: fake\r\nOK\r\n";
     if (g_con.mute != MUTE_ALL) {
-        send(c, kBanner, (int)strlen(kBanner), 0);
+        send_reply(c, kBanner);
     }
     char buf[2048];
     int len = 0;
@@ -162,7 +187,13 @@ static void serve_client(sock_t c)
                 reply = g_con.ime_active ? "connected=1\r\nversion=1\r\ntextmode=0\r\nactive=1\r\nOK\r\n"
                                          : "connected=1\r\nversion=1\r\ntextmode=0\r\nactive=0\r\nOK\r\n";
             }
-            send(c, reply, (int)strlen(reply), 0);
+            else if (g_con.bad_token && strncmp(last, "auth ", 5) == 0) {
+                reply = "KO: authentication token does not match\r\n";
+            }
+            else if (g_con.refuse && strncmp(last, "auth ", 5) != 0) {
+                reply = "KO: refused\r\n";
+            }
+            send_reply(c, reply);
         }
     }
 }
@@ -207,17 +238,14 @@ static int start_console(void)
     }
     g_con.port = ntohs(addr.sin_port);
 #ifdef _WIN32
-    HANDLE t = CreateThread(NULL, 0, server_main, NULL, 0, NULL);
-    if (!t) {
+    server_thread = CreateThread(NULL, 0, server_main, NULL, 0, NULL);
+    if (!server_thread) {
         return -1;
     }
-    CloseHandle(t);
 #else
-    pthread_t t;
-    if (pthread_create(&t, NULL, server_main, NULL) != 0) {
+    if (pthread_create(&server_thread, NULL, server_main, NULL) != 0) {
         return -1;
     }
-    pthread_detach(t);
 #endif
     return 0;
 }
@@ -234,7 +262,12 @@ static void stop_console(void)
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     connect(s, (struct sockaddr*)&addr, sizeof(addr));
     close_sock(s);
-    sleep_ms(50);
+#ifdef _WIN32
+    WaitForSingleObject(server_thread, INFINITE);
+    CloseHandle(server_thread);
+#else
+    pthread_join(server_thread, NULL);
+#endif
     close_sock(g_con.listener);
 }
 
@@ -442,6 +475,15 @@ static void test_key_and_text_commands(void)
     CHECK_EQ(newline, 0);
     CHECK(mx_text_commit_command(big, sizeof(big), &p, &newline) > 0);
     CHECK_STR(big, "ime commit \xe4\xb8\xad!");
+
+    /* not UTF-8: continuation bytes only. Every call must take some of them,
+     * or modavd_input_text() never returns. */
+    char broken[2 * MX_COMMIT_CHUNK + 8];
+    memset(broken, 0x80, sizeof(broken) - 1);
+    broken[sizeof(broken) - 1] = '\0';
+    p = broken;
+    CHECK_EQ(mx_text_commit_command(big, sizeof(big), &p, &newline), 11 + MX_COMMIT_CHUNK);
+    CHECK_EQ(p - broken, MX_COMMIT_CHUNK);
 }
 
 /* Opens a handle on the fake console and frame; NULL (and a failure counted) if that fails. */
@@ -630,6 +672,192 @@ static void test_no_reply(void)
     modavd_set_log(NULL, NULL);
 }
 
+/* The console refuses the token: no command was sent, so there is no answer to look into. */
+static void test_refused_token(void)
+{
+    fake_frame f;
+    modavd_handle h = open_fake(&f);
+    if (!h) {
+        return;
+    }
+    g_con.bad_token = 1;
+    g_con.event_key = 1;
+    CHECK(!(modavd_capabilities(h) & MODAVD_CAP_KEY));
+    CHECK_EQ(modavd_key(h, 0, 4, 1), MODAVD_E_IO);
+    CHECK_EQ(modavd_touch_down(h, 0, 0, 1, 1, 0), MODAVD_E_IO);
+    CHECK_EQ(modavd_input_text(h, "a"), MODAVD_E_IO);
+    for (int i = 0; i < g_con.count; ++i) {
+        CHECK(strncmp(g_con.lines[i], "auth ", 5) == 0);
+    }
+    g_con.bad_token = 0;
+    CHECK(modavd_capabilities(h) & MODAVD_CAP_KEY); /* asked again on the new session */
+    modavd_close(h);
+    fake_frame_destroy(&f);
+    stop_console();
+}
+
+/* What the user types is not for the log, also when the emulator refuses it. */
+static void test_refused_text_is_not_logged(void)
+{
+    fake_frame f;
+    modavd_handle h = open_fake(&f);
+    if (!h) {
+        return;
+    }
+    g_log[0] = '\0';
+    modavd_set_log(log_sink, NULL);
+    g_con.refuse = 1;
+    CHECK_EQ(modavd_input_text(h, "hunter2"), MODAVD_E_IO);
+    CHECK_STR(g_con.lines[g_con.count - 1], "event text hunt");
+    CHECK(strstr(g_log, "event text -> KO") != NULL);
+    g_con.ime_active = 1;
+    CHECK_EQ(modavd_input_text(h, "hunter2"), MODAVD_E_IO);
+    CHECK_STR(g_con.lines[g_con.count - 1], "ime commit hunter2");
+    CHECK(strstr(g_log, "ime commit -> KO") != NULL);
+    CHECK(strstr(g_log, "hunt") == NULL);
+    modavd_set_log(NULL, NULL);
+    modavd_close(h);
+    fake_frame_destroy(&f);
+    stop_console();
+}
+
+#ifdef _WIN32
+static DWORD WINAPI ask_capabilities(LPVOID arg)
+{
+    modavd_capabilities((modavd_handle)arg);
+    return 0;
+}
+
+static DWORD WINAPI touch_once(LPVOID arg)
+{
+    return (DWORD)modavd_touch_down((modavd_handle)arg, 0, 0, 1, 1, 0);
+}
+
+/* The emulator exits while a touch is on its way: the thread that notices
+ * unmaps the frame under shm_lock, so the touch must read the display size
+ * under it too, and finds no mapping instead of a freed one. */
+static void test_touch_while_unmapping(void)
+{
+    fake_frame f;
+    modavd_handle h = open_fake(&f);
+    if (!h) {
+        return;
+    }
+    AcquireSRWLockExclusive((PSRWLOCK)&h->shm_lock);
+    HANDLE t = CreateThread(NULL, 0, touch_once, h, 0, NULL);
+    CHECK(t != NULL);
+    if (t) {
+        CHECK_EQ(WaitForSingleObject(t, 300), WAIT_TIMEOUT);
+        /* The waiting touch must not hold the input lock. */
+        HANDLE other = CreateThread(NULL, 0, ask_capabilities, h, 0, NULL);
+        CHECK(other != NULL);
+        if (other) {
+            if (WaitForSingleObject(other, 10000) != WAIT_OBJECT_0) {
+                fprintf(stderr, "a touch waiting for shm_lock holds the input lock\n");
+                exit(1); /* both threads still use the handle */
+            }
+            CloseHandle(other);
+        }
+    }
+    mx_shm_close(&h->shm); /* as emulator_exited() does */
+    ReleaseSRWLockExclusive((PSRWLOCK)&h->shm_lock);
+    if (t) {
+        DWORD rc = 0;
+        if (WaitForSingleObject(t, 10000) != WAIT_OBJECT_0) {
+            fprintf(stderr, "the touch never came back\n");
+            exit(1); /* it still uses the handle */
+        }
+        CHECK(GetExitCodeThread(t, &rc));
+        CHECK_EQ((int)rc, MODAVD_E_NOT_READY);
+        CloseHandle(t);
+    }
+    modavd_close(h);
+    fake_frame_destroy(&f);
+    stop_console();
+}
+#endif
+
+/* One shared handle, independent capture, contact and key users; each worker
+ * reports privately and the main thread observes results only after join. */
+typedef struct parallel_arg { modavd_handle handle; unsigned kind; int failed; } parallel_arg;
+#ifdef _WIN32
+static DWORD WINAPI parallel_call(LPVOID arg)
+#else
+static void* parallel_call(void* arg)
+#endif
+{
+    parallel_arg* a=arg;
+    for (int i=0;i<16;++i) {
+        if (a->kind == 0) {
+            modavd_frame_info info={0};
+            info.size=sizeof(info);
+            size_t bytes=1280u*720u*4u;
+            uint8_t* frame=malloc(bytes);
+            if (!frame) { a->failed=1; break; }
+            int rc=modavd_capture(a->handle,0,MODAVD_FMT_BGRA,0,frame,bytes,&info);
+            if (rc!=MODAVD_OK || info.width!=1280 || info.height!=720 || info.stride!=5120 ||
+                frame[bytes-4]!=(1279u & 255u) || frame[bytes-3]!=(719u & 255u) || frame[bytes-1]!=255)
+                a->failed=1;
+            free(frame);
+        } else if (a->kind == 1) {
+            if (modavd_touch_down(a->handle,0,0,i+1,i+2,300)!=MODAVD_OK ||
+                modavd_touch_up(a->handle,0,0)!=MODAVD_OK) a->failed=1;
+        } else {
+            if (modavd_key(a->handle,0,66,1)!=MODAVD_OK ||
+                modavd_key(a->handle,0,66,0)!=MODAVD_OK) a->failed=1;
+        }
+        if (a->failed) break;
+    }
+    return 0;
+}
+static void test_parallel_callers(void)
+{
+    fake_frame f;
+    modavd_handle h=open_fake(&f);
+    if (!h) return;
+    g_con.segmented=1;
+    g_con.event_key=1;
+    CHECK(modavd_capabilities(h)&MODAVD_CAP_KEY);
+#ifdef _WIN32
+    HANDLE threads[3];
+#else
+    pthread_t threads[3];
+#endif
+    parallel_arg args[3];
+    unsigned n=0;
+    for (;n<3;++n) {
+        args[n].handle=h; args[n].kind=n; args[n].failed=0;
+#ifdef _WIN32
+        threads[n]=CreateThread(NULL,0,parallel_call,&args[n],0,NULL);
+        if (!threads[n]) { ++g_failures; break; }
+#else
+        if (pthread_create(&threads[n],NULL,parallel_call,&args[n])) { ++g_failures; break; }
+#endif
+    }
+    for (unsigned j=0;j<n;++j) {
+#ifdef _WIN32
+        CHECK_EQ(WaitForSingleObject(threads[j],INFINITE),WAIT_OBJECT_0);
+        CloseHandle(threads[j]);
+#else
+        CHECK_EQ(pthread_join(threads[j],NULL),0);
+#endif
+        CHECK_EQ(args[j].failed,0);
+    }
+    modavd_close(h);
+    CHECK_EQ(wait_lines(67),67);
+    stop_console();
+    int downs=0, ups=0, keydowns=0, keyups=0;
+    for (int i=0;i<g_con.count;++i) {
+        const char* line=g_con.lines[i];
+        if (strstr(line,"3:57:0 ")) ++downs;
+        if (strstr(line,"3:57:-1 ")) ++ups;
+        if (!strcmp(line,"event key 28 1")) ++keydowns;
+        if (!strcmp(line,"event key 28 0")) ++keyups;
+    }
+    CHECK_EQ(downs,16); CHECK_EQ(ups,16); CHECK_EQ(keydowns,16); CHECK_EQ(keyups,16);
+    fake_frame_destroy(&f);
+}
+
 int main(void)
 {
 #ifdef _WIN32
@@ -642,6 +870,12 @@ int main(void)
     test_keys_and_text_old_emulator();
     test_keys_new_emulator();
     test_no_reply();
+    test_refused_token();
+    test_refused_text_is_not_logged();
+#ifdef _WIN32
+    test_touch_while_unmapping();
+#endif
+    test_parallel_callers();
 #ifdef _WIN32
     WSACleanup();
 #endif

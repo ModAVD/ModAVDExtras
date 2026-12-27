@@ -63,11 +63,12 @@ static void CALLBACK emulator_exited(PVOID ctx, BOOLEAN timed_out)
     (void)timed_out;
     struct modavd_instance* h = (struct modavd_instance*)ctx;
     AcquireSRWLockExclusive((PSRWLOCK)&h->shm_lock);
-    if (h->shm.view) {
-        mx_log(MODAVD_LOG_INFO, "port=%d: the emulator exited, released its shared memory", h->console_port);
-        mx_shm_close(&h->shm);
-    }
+    int mapped = h->shm.view != NULL;
+    mx_shm_close(&h->shm);
     ReleaseSRWLockExclusive((PSRWLOCK)&h->shm_lock);
+    if (mapped) {
+        mx_log(MODAVD_LOG_INFO, "port=%d: the emulator exited, released its shared memory", h->console_port);
+    }
 }
 
 static int watch_emulator(struct modavd_instance* h, unsigned long pid)
@@ -467,12 +468,18 @@ int mx_copy_frame(const mx_shm* shm, uint32_t format, uint32_t flags, int simd, 
     if (!bpp || !info || info->size < sizeof(modavd_frame_info)) {
         return MODAVD_E_INVALID;
     }
+    if (shm->size < MX_HEADER_SIZE) {
+        return MODAVD_E_RESIZED;
+    }
     const volatile mx_video_info* vi = (const volatile mx_video_info*)shm->view;
     /* An emulator that writes the sequence number says so in fps; one that
      * does not keeps the old check below (an odd number means nothing there). */
     int seqlock = (vi->fps & MX_FPS_SEQLOCK) != 0;
     uint32_t w = vi->width;
     uint32_t h = vi->height;
+    if (h > INT32_MAX || w > (uint32_t)INT32_MAX / (uint32_t)bpp) {
+        return MODAVD_E_RESIZED; /* no emulator has such a display, and info could not say it */
+    }
     info->width = (int32_t)w;
     info->height = (int32_t)h;
     info->stride = (int32_t)(w * (uint32_t)bpp);
@@ -485,7 +492,8 @@ int mx_copy_frame(const mx_shm* shm, uint32_t format, uint32_t flags, int simd, 
     if (w == 0 || h == 0 || (info->timestamp_us == 0 && !(flags & MX_CAPTURE_UNPUBLISHED))) {
         return MODAVD_E_NOT_READY;
     }
-    if (MX_HEADER_SIZE + (uint64_t)w * h * 4 > shm->size) {
+    /* Divide: width * height * 4 can overflow 64 bits. info holds the new size. */
+    if (w > (shm->size - MX_HEADER_SIZE) / 4u / h) {
         return MODAVD_E_RESIZED;
     }
     if (!buf || buf_size == 0) {
@@ -564,6 +572,29 @@ int mx_capture_frame(struct modavd_instance* h, uint32_t format, uint32_t flags,
 #else
     return mx_copy_frame(&h->shm, format, flags, h->simd, buf, buf_size, info);
 #endif
+}
+
+size_t mx_read_header(struct modavd_instance* h, mx_video_info* out)
+{
+    size_t size = 0;
+    memset(out, 0, sizeof(*out));
+#ifdef _WIN32
+    /* emulator_exited() may unmap the region at any time. */
+    AcquireSRWLockShared((PSRWLOCK)&h->shm_lock);
+#endif
+    if (h->shm.view && h->shm.size >= MX_HEADER_SIZE) {
+        const volatile mx_video_info* vi = (const volatile mx_video_info*)h->shm.view;
+        out->width = vi->width;
+        out->height = vi->height;
+        out->fps = vi->fps;
+        out->frame_number = vi->frame_number;
+        out->ts_us = vi->ts_us;
+        size = h->shm.size;
+    }
+#ifdef _WIN32
+    ReleaseSRWLockShared((PSRWLOCK)&h->shm_lock);
+#endif
+    return size;
 }
 
 int modavd_capture(modavd_handle h, int display, uint32_t format, uint32_t flags, void* buf, size_t buf_size,

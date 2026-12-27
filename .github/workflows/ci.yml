@@ -27,10 +27,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "configure failed" }
           cmake --build build --config Release
           if ($LASTEXITCODE -ne 0) { throw "build failed" }
-          ctest --test-dir build -C Release --output-on-failure
+          ctest --test-dir build -C Release --no-tests=error --output-on-failure
           if ($LASTEXITCODE -ne 0) { throw "tests failed" }
           # Print diagnostic checksums for the Windows artifacts.
           Get-ChildItem build\Release\*.dll | Sort-Object Name | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name }
+      - name: Compare PE exports, including the exact compatibility surface
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python tests/check_release_abi.py build/Release
       - name: Upload the Windows libraries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -44,7 +48,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04, macos-15, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -58,7 +62,7 @@ jobs:
           set -euo pipefail
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build
-          ctest --test-dir build --output-on-failure
+          ctest --test-dir build --no-tests=error --output-on-failure
           # Print a diagnostic checksum and what the library needs from the system.
           cd build
           if [ "$RUNNER_OS" = macOS ]; then
@@ -69,6 +73,11 @@ jobs:
             objdump -T "$lib" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 1
           fi
           cmake -E sha256sum "$lib"
+
+      - name: Compare published exports and native ABI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tests/check_release_abi.py build
 
   privacy:
     runs-on: ubuntu-24.04
@@ -133,3 +142,65 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: '"$RUNNER_TEMP/zizmor/bin/zizmor" --format=github --no-progress .'
+
+  linux-instrumented:
+    name: Linux / ${{ matrix.label }}
+    needs: privacy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: ASan + UBSan
+            sanitizers: address,undefined
+          - label: TSan
+            sanitizers: thread
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run normal workloads with instrumentation
+        shell: bash
+        env:
+          CHECKS: ${{ matrix.sanitizers }}
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+          TSAN_OPTIONS: halt_on_error=1
+        run: |
+          set -euo pipefail
+          cmake -S . -B checked -DCMAKE_C_COMPILER=clang -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            "-DCMAKE_C_FLAGS=-fsanitize=$CHECKS -fno-sanitize-recover=all -fno-omit-frame-pointer"
+          cmake --build checked --parallel 2
+          ctest --test-dir checked --no-tests=error --output-on-failure --timeout 150
+
+  windows-instrumented:
+    name: Windows / MSVC ASan
+    needs: privacy
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run normal workloads with MSVC address instrumentation
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake -S . -B checked -A x64 '-DCMAKE_C_FLAGS=/fsanitize=address' '-DCMAKE_EXE_LINKER_FLAGS=/INCREMENTAL:NO' '-DCMAKE_SHARED_LINKER_FLAGS=/INCREMENTAL:NO'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build checked --config RelWithDebInfo --parallel 2
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # Use the runtime from the exact selected toolset, not the first DLL
+          # from a wildcard lookup (several toolsets can coexist on a runner).
+          $cfg = @(Get-ChildItem checked/CMakeFiles/*/CMakeCCompiler.cmake)
+          if ($cfg.Count -ne 1) { throw 'No unique C compiler record' }
+          $compiler = [regex]::Match((Get-Content $cfg[0] -Raw), '(?m)^set\(CMAKE_C_COMPILER "([^"]+)"\)').Groups[1].Value
+          if (-not (Test-Path $compiler -PathType Leaf)) { throw 'Configured C compiler not found' }
+          $runtime = Join-Path (Split-Path $compiler) 'clang_rt.asan_dynamic-x86_64.dll'
+          if (-not (Test-Path $runtime -PathType Leaf)) { throw 'Matching ASan runtime missing' }
+          Copy-Item $runtime checked/RelWithDebInfo/
+          Write-Host "ASan compiler $compiler; runtime version $((Get-Item $runtime).VersionInfo.FileVersion)"
+          ctest --test-dir checked -C RelWithDebInfo -R '^pixel_reference$' --no-tests=error --output-on-failure --timeout 35
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ctest --test-dir checked -C RelWithDebInfo -E '^pixel_reference$' --no-tests=error --output-on-failure --timeout 150
+          exit $LASTEXITCODE

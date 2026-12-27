@@ -14,6 +14,7 @@
 
 #ifndef _WIN32
 #include <pthread.h>
+#include <stdatomic.h>
 #include <time.h>
 #endif
 
@@ -198,6 +199,8 @@ static void test_capture_from_fake_frame(void)
     /* the display grew past the region */
     fake_frame_set_size(&f, w * 4, hgt * 4);
     CHECK_EQ(modavd_capture(h, 0, MODAVD_FMT_BGR, 0, NULL, 0, &info), MODAVD_E_RESIZED);
+    CHECK_EQ(info.width, w * 4); /* the new size, for the caller's next buffer */
+    CHECK_EQ(info.height, hgt * 4);
     fake_frame_set_size(&f, w, hgt);
     CHECK_EQ(modavd_capture(h, 0, MODAVD_FMT_BGR, 0, NULL, 0, &info), MODAVD_OK);
 
@@ -211,6 +214,46 @@ static void test_capture_from_fake_frame(void)
     modavd_close(h);
     modavd_close(NULL);
     fake_frame_destroy(&f);
+}
+
+/* A damaged header: sizes whose byte count wraps around 32 or 64 bits must not
+ * look as if they fit. Nothing may be copied. */
+static void test_capture_impossible_sizes(void)
+{
+    static const uint32_t kSizes[][2] = {
+        { 0x80000000u, 0x80000000u }, { 0x40000000u, 0x40000000u }, { 0x20000000u, 0x20000000u },
+        { 0x10000000u, 0x40000000u }, { 0x40000001u, 1u }, { 1u, 0x80000000u }, { 0xFFFFFFFFu, 0xFFFFFFFFu },
+        { 0x20000000u, 1u }, { 2u, 3u }, { 5u, 1u },
+    };
+    static const uint32_t kFormats[] = { MODAVD_FMT_BGRA, MODAVD_FMT_BGR, MODAVD_FMT_RGBA };
+    union {
+        mx_video_info vi;
+        uint8_t bytes[MX_HEADER_SIZE + 2 * 2 * 4];
+    } region;
+    memset(&region, 0x5A, sizeof(region));
+    for (size_t i = 0; i < sizeof(kSizes) / sizeof(kSizes[0]); ++i) {
+        mx_video_info vi = { kSizes[i][0], kSizes[i][1], 60, 7, 1 };
+        region.vi = vi;
+        mx_shm shm = { NULL, region.bytes, sizeof(region.bytes) };
+        for (size_t f = 0; f < sizeof(kFormats) / sizeof(kFormats[0]); ++f) {
+            uint8_t buf[64];
+            memset(buf, 0xA7, sizeof(buf));
+            modavd_frame_info info;
+            memset(&info, 0, sizeof(info));
+            info.size = sizeof(info);
+            CHECK_EQ(mx_copy_frame(&shm, kFormats[f], 0, 0, NULL, 0, &info), MODAVD_E_RESIZED);
+            CHECK_EQ(mx_copy_frame(&shm, kFormats[f], 0, 0, buf, sizeof(buf), &info), MODAVD_E_RESIZED);
+            for (size_t b = 0; b < sizeof(buf); ++b) {
+                CHECK_EQ(buf[b], 0xA7);
+            }
+        }
+    }
+    /* A region too small for its own header. */
+    mx_shm tiny = { NULL, region.bytes, MX_HEADER_SIZE - 1 };
+    modavd_frame_info info;
+    memset(&info, 0, sizeof(info));
+    info.size = sizeof(info);
+    CHECK_EQ(mx_copy_frame(&tiny, MODAVD_FMT_BGRA, 0, 0, NULL, 0, &info), MODAVD_E_RESIZED);
 }
 
 static void test_capture_before_first_frame(void)
@@ -562,7 +605,11 @@ static void test_open_log_fps(void)
 typedef struct seq_writer {
     fake_frame* frame;
     uint32_t w, h;
+#ifdef _WIN32
     volatile int stop;
+#else
+    atomic_int stop;
+#endif
     uint32_t frames; /* written, read after the thread ended */
 } seq_writer;
 
@@ -589,6 +636,17 @@ static void seq_writer_run(seq_writer* wr)
     while (!wr->stop) {
         seq_write_frame(wr->frame, (size_t)wr->w * wr->h);
         ++wr->frames;
+        /* An instrumented reader may take longer than every spin gap. Give it
+         * genuine stable publication windows without reducing churn or the
+         * required number of verified full captures. */
+        if (wr->frames >= 128 && wr->frames % 32 == 0) {
+#ifdef _WIN32
+            Sleep(2);
+#else
+            struct timespec quiet = { 0, 2000000L };
+            nanosleep(&quiet, NULL);
+#endif
+        }
         uint32_t spins = (wr->frames * 7919u) % 40000u;
         for (uint32_t i = 0; i < spins; ++i) {
             idle = idle + 1u;
@@ -983,6 +1041,7 @@ int main(int argc, char** argv)
     test_version_and_errors();
     test_open_errors();
     test_capture_from_fake_frame();
+    test_capture_impossible_sizes();
     test_capture_before_first_frame();
     test_capture_new_frame_mid_copy();
     test_capture_seqlock();

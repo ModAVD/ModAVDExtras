@@ -102,12 +102,12 @@ static void log_no_reply(int level, int port, const char* to, int err)
     }
 }
 
-/* Reads until a line "OK" (returns 1) or a line starting with "KO" (returns 0).
+/* Reads until a whole "OK" line (returns 1) or a whole "KO" line (returns 0).
  * Returns -1 on a socket error, a timeout, a closed connection (*err = 0) or an
  * overlong reply. */
 static int read_until_ok(mx_socket s, char* buf, int cap, int* err)
 {
-    int len = 0;
+    int len = 0, line = 0, scanned = 0;
     *err = 0;
     for (;;) {
         int n = (int)recv(s, buf + len, cap - 1 - len, 0);
@@ -117,11 +117,22 @@ static int read_until_ok(mx_socket s, char* buf, int cap, int* err)
         }
         len += n;
         buf[len] = '\0';
-        if (strncmp(buf, "OK", 2) == 0 || strstr(buf, "\nOK")) {
-            return 1;
-        }
-        if (strncmp(buf, "KO", 2) == 0 || strstr(buf, "\nKO")) {
-            return 0;
+        /* The reason after "KO:" can be needed by the caller. A recv() can
+         * end in the middle of either status word or the rest of the line. */
+        while (scanned < len) {
+            if (buf[scanned++] != '\n') continue;
+            int end = scanned - 1;
+            if (end > line && buf[end - 1] == '\r') --end;
+            int count = end - line;
+            /* "OK" and "KO: reason", but some commands say "OK: ..." or "KO usage: ...". */
+            if (count >= 2 && (count == 2 || buf[line + 2] == ':' || buf[line + 2] == ' ')) {
+                int ok = memcmp(buf + line, "OK", 2) == 0;
+                if (ok || memcmp(buf + line, "KO", 2) == 0) {
+                    buf[scanned] = '\0'; /* the reply ends here, whatever came with it */
+                    return ok;
+                }
+            }
+            line = scanned;
         }
         if (len >= cap - 1) {
 #ifdef _WIN32
