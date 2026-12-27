@@ -31,6 +31,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "tests failed" }
           # Print diagnostic checksums for the Windows artifacts.
           Get-ChildItem build\Release\*.dll | Sort-Object Name | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name }
+      - name: Compare PE exports, including the exact compatibility surface
+        run: python tests/check_release_abi.py build/Release
       - name: Upload the Windows libraries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -69,6 +71,9 @@ jobs:
             objdump -T "$lib" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 1
           fi
           cmake -E sha256sum "$lib"
+
+      - name: Compare published exports and native ABI
+        run: python3 tests/check_release_abi.py build
 
   privacy:
     runs-on: ubuntu-24.04

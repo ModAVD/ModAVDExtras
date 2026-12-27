@@ -44,6 +44,15 @@ static void sleep_ms(int ms)
 }
 #endif
 
+#ifndef _WIN32
+#include <stdatomic.h>
+typedef atomic_int test_flag;
+static pthread_t server_thread;
+#else
+typedef volatile int test_flag;
+static HANDLE server_thread;
+#endif
+
 static int g_failures;
 
 #define CHECK(cond)                                                                                                   \
@@ -74,19 +83,19 @@ static int g_failures;
 
 /* ---- a fake console: replies OK to every line, records what it got ---- */
 
-#define MAX_LINES 64
+#define MAX_LINES 96
 
 static struct {
     sock_t listener;
     int port;
     char lines[MAX_LINES][256];
-    volatile int count;
-    volatile int connections;
-    volatile int drop_next; /* close without replying to the next command, this many times */
-    volatile int mute;      /* take connections and read, but never answer (MUTE_*) */
-    volatile int stop;
-    volatile int event_key;  /* the console has "event key" */
-    volatile int ime_active; /* "ime status": the host input method is connected and a text field has the focus */
+    test_flag count;
+    test_flag connections;
+    test_flag drop_next; /* close without replying to the next command, this many times */
+    test_flag mute;      /* take connections and read, but never answer (MUTE_*) */
+    test_flag stop;
+    test_flag event_key;  /* the console has "event key" */
+    test_flag ime_active; /* "ime status": the host input method is connected and a text field has the focus */
 } g_con;
 
 /* MUTE_ALL: not even the greeting, as when the whole emulator process is stopped.
@@ -207,17 +216,14 @@ static int start_console(void)
     }
     g_con.port = ntohs(addr.sin_port);
 #ifdef _WIN32
-    HANDLE t = CreateThread(NULL, 0, server_main, NULL, 0, NULL);
-    if (!t) {
+    server_thread = CreateThread(NULL, 0, server_main, NULL, 0, NULL);
+    if (!server_thread) {
         return -1;
     }
-    CloseHandle(t);
 #else
-    pthread_t t;
-    if (pthread_create(&t, NULL, server_main, NULL) != 0) {
+    if (pthread_create(&server_thread, NULL, server_main, NULL) != 0) {
         return -1;
     }
-    pthread_detach(t);
 #endif
     return 0;
 }
@@ -234,7 +240,12 @@ static void stop_console(void)
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     connect(s, (struct sockaddr*)&addr, sizeof(addr));
     close_sock(s);
-    sleep_ms(50);
+#ifdef _WIN32
+    WaitForSingleObject(server_thread, INFINITE);
+    CloseHandle(server_thread);
+#else
+    pthread_join(server_thread, NULL);
+#endif
     close_sock(g_con.listener);
 }
 
@@ -630,6 +641,70 @@ static void test_no_reply(void)
     modavd_set_log(NULL, NULL);
 }
 
+#ifndef _WIN32
+/* One shared handle, independent capture, contact and key users; each worker
+ * reports privately and the main thread observes results only after join. */
+typedef struct parallel_arg { modavd_handle handle; unsigned kind; int failed; } parallel_arg;
+static void* parallel_call(void* arg)
+{
+    parallel_arg* a=arg;
+    for (int i=0;i<16;++i) {
+        if (a->kind == 0) {
+            modavd_frame_info info={0};
+            info.size=sizeof(info);
+            size_t bytes=1280u*720u*4u;
+            uint8_t* frame=malloc(bytes);
+            if (!frame) { a->failed=1; break; }
+            int rc=modavd_capture(a->handle,0,MODAVD_FMT_BGRA,0,frame,bytes,&info);
+            if (rc!=MODAVD_OK || info.width!=1280 || info.height!=720 || info.stride!=5120 ||
+                frame[bytes-4]!=(uint8_t)1279 || frame[bytes-3]!=(uint8_t)719 || frame[bytes-1]!=255)
+                a->failed=1;
+            free(frame);
+        } else if (a->kind == 1) {
+            if (modavd_touch_down(a->handle,0,0,i+1,i+2,300)!=MODAVD_OK ||
+                modavd_touch_up(a->handle,0,0)!=MODAVD_OK) a->failed=1;
+        } else {
+            if (modavd_key(a->handle,0,66,1)!=MODAVD_OK ||
+                modavd_key(a->handle,0,66,0)!=MODAVD_OK) a->failed=1;
+        }
+        if (a->failed) break;
+    }
+    return NULL;
+}
+static void test_parallel_callers(void)
+{
+    fake_frame f;
+    modavd_handle h=open_fake(&f);
+    if (!h) return;
+    g_con.event_key=1;
+    CHECK(modavd_capabilities(h)&MODAVD_CAP_KEY);
+    pthread_t threads[3];
+    parallel_arg args[3];
+    unsigned n=0;
+    for (;n<3;++n) {
+        args[n]=(parallel_arg){h,n,0};
+        if (pthread_create(&threads[n],NULL,parallel_call,&args[n])) { ++g_failures; break; }
+    }
+    for (unsigned j=0;j<n;++j) {
+        CHECK_EQ(pthread_join(threads[j],NULL),0);
+        CHECK_EQ(args[j].failed,0);
+    }
+    modavd_close(h);
+    CHECK_EQ(wait_lines(67),67);
+    stop_console();
+    int downs=0, ups=0, keydowns=0, keyups=0;
+    for (int i=0;i<g_con.count;++i) {
+        const char* line=g_con.lines[i];
+        if (strstr(line,"3:57:0 ")) ++downs;
+        if (strstr(line,"3:57:-1 ")) ++ups;
+        if (!strcmp(line,"event key 28 1")) ++keydowns;
+        if (!strcmp(line,"event key 28 0")) ++keyups;
+    }
+    CHECK_EQ(downs,16); CHECK_EQ(ups,16); CHECK_EQ(keydowns,16); CHECK_EQ(keyups,16);
+    fake_frame_destroy(&f);
+}
+#endif
+
 int main(void)
 {
 #ifdef _WIN32
@@ -642,6 +717,9 @@ int main(void)
     test_keys_and_text_old_emulator();
     test_keys_new_emulator();
     test_no_reply();
+#ifndef _WIN32
+    test_parallel_callers();
+#endif
 #ifdef _WIN32
     WSACleanup();
 #endif

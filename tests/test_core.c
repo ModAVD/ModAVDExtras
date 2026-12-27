@@ -14,6 +14,7 @@
 
 #ifndef _WIN32
 #include <pthread.h>
+#include <stdatomic.h>
 #include <time.h>
 #endif
 
@@ -562,7 +563,11 @@ static void test_open_log_fps(void)
 typedef struct seq_writer {
     fake_frame* frame;
     uint32_t w, h;
+#ifdef _WIN32
     volatile int stop;
+#else
+    atomic_int stop;
+#endif
     uint32_t frames; /* written, read after the thread ended */
 } seq_writer;
 

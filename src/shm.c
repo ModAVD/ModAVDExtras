@@ -99,7 +99,7 @@ int mx_shm_open(int port, mx_shm* out)
         return MODAVD_E_IO;
     }
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+    if (fstat(fd, &st) != 0 || st.st_size < MX_HEADER_SIZE) {
         close(fd);
         return MODAVD_E_IO;
     }
