@@ -140,8 +140,13 @@ int mx_touch_command(char* buf, size_t cap, int action, int contact, int ax, int
 #define MX_KEYBOARD_CHUNK MX_MEASURE_KEYBOARD_CHUNK
 #define MX_KEYBOARD_GAP_MS MX_MEASURE_KEYBOARD_GAP_MS
 #else
-#define MX_KEYBOARD_CHUNK 1  /* characters per "event text"; measured under two guest CPU workers */
-#define MX_KEYBOARD_GAP_MS 8 /* 2x the smallest loss-free measured gap, not a delivery ACK */
+#define MX_KEYBOARD_CHUNK 1  /* characters per "event text" */
+/* The guest virtio-input receive ring has about 64 event slots. An ordinary
+ * character press/release consumes four (two key events and two SYN_REPORTs);
+ * at 8 ms per character a free ring can absorb roughly 128 ms of a guest
+ * stall. Modifiers consume more slots, an already busy ring has less room,
+ * and longer stalls can still lose keys. The delay is not a delivery ACK. */
+#define MX_KEYBOARD_GAP_MS 8
 #endif
 #define MX_COMMIT_CHUNK 480  /* bytes of text per "ime commit" */
 

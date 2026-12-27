@@ -212,6 +212,8 @@ def main():
     parser.add_argument("--mode", choices=("measure","require-exact","old-gap"), default="measure")
     parser.add_argument("--verify-100", action="store_true")
     args = parser.parse_args()
+    if args.mode == "require-exact":
+        args.verify_100 = True  # strict regression must include both latency groups
     check(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_OS") == "Linux",
           "keyboard measurement requires GitHub-hosted CI; never run it locally")
     lib = Library(Path(args.library).resolve())
@@ -248,13 +250,19 @@ def main():
         emu.cleanup()
     summary = {"chunk":args.chunk, "gap_ms":args.gap, "mode":args.mode, "groups":summaries}
     (OUT / "pacing-summary.json").write_text(json.dumps(summary, indent=2)+"\n")
+    if args.mode == "old-gap":
+        # One genuine wrong guest receipt with a valid idle OR loaded sample
+        # disproves the old pacing. Keep the actual counts for both conditions;
+        # do not count a load-precondition failure as the expected negative.
+        check(any(g["valid_load_loss_samples"] > 0 for g in summaries),
+              "old-gap negative control did not reproduce loss in a valid sample")
+        raise SystemExit("EXPECTED NEGATIVE: old 4 ms pacing returned OK with wrong guest text in a valid sample")
     check(all(group["samples"] == group["valid_load_samples"] for group in summaries),
           "measurement did not establish the requested idle or two-CPU loaded condition")
-    if args.mode == "old-gap":
-        busy = next(g for g in summaries if g["loaded"] and g["length"] == 512)
-        check(busy["valid_load_loss_samples"] > 0, "old-gap negative control did not reproduce loss at measured load")
-        raise SystemExit("EXPECTED NEGATIVE: old 4 ms pacing returned OK with wrong guest text under load")
     if args.mode == "require-exact":
+        check({(g["loaded"], g["length"], g["samples"]) for g in summaries} ==
+              {(False, 512, 20), (True, 512, 20), (False, 100, 3), (True, 100, 3)},
+              "strict regression missing required 512- or 100-character group")
         check(all(g["samples"] == g["exact_samples"] for g in summaries), "keyboard pacing lost or corrupted text")
         # The old polling-arrival metric includes the cost of a new ADB
         # request. Use both actual API wall time and the independent streaming
