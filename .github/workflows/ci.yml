@@ -182,13 +182,21 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $runtime = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Tools\MSVC\*\bin\Hostx64\x64\clang_rt.asan_dynamic-x86_64.dll' | Select-Object -First 1
-          if (-not $runtime) { throw 'MSVC ASan runtime missing' }
-          $env:PATH = (Split-Path $runtime) + ';' + $env:PATH
           cmake -S . -B checked -A x64 '-DCMAKE_C_FLAGS=/fsanitize=address' '-DCMAKE_EXE_LINKER_FLAGS=/INCREMENTAL:NO' '-DCMAKE_SHARED_LINKER_FLAGS=/INCREMENTAL:NO'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cmake --build checked --config RelWithDebInfo --parallel 2
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ctest --test-dir checked -C RelWithDebInfo --no-tests=error --output-on-failure --timeout 150
+          # Use the runtime from the exact selected toolset, not the first DLL
+          # from a wildcard lookup (several toolsets can coexist on a runner).
+          $cfg = @(Get-ChildItem checked/CMakeFiles/*/CMakeCCompiler.cmake)
+          if ($cfg.Count -ne 1) { throw 'No unique C compiler record' }
+          $compiler = [regex]::Match((Get-Content $cfg[0] -Raw), '(?m)^set\(CMAKE_C_COMPILER "([^"]+)"\)').Groups[1].Value
+          if (-not (Test-Path $compiler -PathType Leaf)) { throw 'Configured C compiler not found' }
+          $runtime = Join-Path (Split-Path $compiler) 'clang_rt.asan_dynamic-x86_64.dll'
+          if (-not (Test-Path $runtime -PathType Leaf)) { throw 'Matching ASan runtime missing' }
+          Copy-Item $runtime checked/RelWithDebInfo/
+          Write-Host "ASan compiler $compiler; runtime version $((Get-Item $runtime).VersionInfo.FileVersion)"
+          ctest --test-dir checked -C RelWithDebInfo -R '^pixel_reference$' --no-tests=error --output-on-failure --timeout 35
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ctest --test-dir checked -C RelWithDebInfo -E '^pixel_reference$' --no-tests=error --output-on-failure --timeout 150
           exit $LASTEXITCODE
