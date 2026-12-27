@@ -107,7 +107,7 @@ static void log_no_reply(int level, int port, const char* to, int err)
  * overlong reply. */
 static int read_until_ok(mx_socket s, char* buf, int cap, int* err)
 {
-    int len = 0;
+    int len = 0, line = 0, scanned = 0;
     *err = 0;
     for (;;) {
         int n = (int)recv(s, buf + len, cap - 1 - len, 0);
@@ -117,11 +117,17 @@ static int read_until_ok(mx_socket s, char* buf, int cap, int* err)
         }
         len += n;
         buf[len] = '\0';
-        if (strncmp(buf, "OK", 2) == 0 || strstr(buf, "\nOK")) {
-            return 1;
-        }
-        if (strncmp(buf, "KO", 2) == 0 || strstr(buf, "\nKO")) {
-            return 0;
+        /* The reason after "KO:" can be needed by the caller. A recv() can
+         * end in the middle of either status word or the rest of the line. */
+        while (scanned < len) {
+            if (buf[scanned++] != '\n') continue;
+            int end = scanned - 1;
+            if (end > line && buf[end - 1] == '\r') --end;
+            int count = end - line;
+            if (count == 2 && memcmp(buf + line, "OK", 2) == 0) return 1;
+            if (count >= 2 && memcmp(buf + line, "KO", 2) == 0 &&
+                (count == 2 || buf[line + 2] == ':')) return 0;
+            line = scanned;
         }
         if (len >= cap - 1) {
 #ifdef _WIN32
