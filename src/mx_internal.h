@@ -134,8 +134,15 @@ int mx_touch_axis(int v, int size);
 int mx_touch_command(char* buf, size_t cap, int action, int contact, int ax, int ay, int pressure);
 
 /* ---- input.c: keys and text ---- */
-#define MX_KEYBOARD_CHUNK 4  /* characters per "event text": a longer burst overruns the guest keyboard's queue */
-#define MX_KEYBOARD_GAP_MS 4 /* pause after each of them, for the guest to read the keys */
+/* The isolated CI measurement library can compile the same input path with
+ * explicit test parameters. Shipping targets never define this switch. */
+#ifdef MX_KEYBOARD_MEASUREMENT
+#define MX_KEYBOARD_CHUNK MX_MEASURE_KEYBOARD_CHUNK
+#define MX_KEYBOARD_GAP_MS MX_MEASURE_KEYBOARD_GAP_MS
+#else
+#define MX_KEYBOARD_CHUNK 4  /* characters per "event text" */
+#define MX_KEYBOARD_GAP_MS 4 /* pause after each chunk for the guest keyboard */
+#endif
 #define MX_COMMIT_CHUNK 480  /* bytes of text per "ime commit" */
 
 /* The Linux input code (KEY_*) of an Android key code (KEYCODE_*), 0 if the

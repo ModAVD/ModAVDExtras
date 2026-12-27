@@ -53,6 +53,28 @@ target_include_directories(modavd_extras PUBLIC include PRIVATE src)
 target_compile_definitions(modavd_extras PRIVATE MODAVD_EXTRAS_BUILD MODAVD_EXTRAS_VERSION="${PROJECT_VERSION}")
 mx_link_system(modavd_extras)
 
+# CI-only test library, not installed or linked into the published targets.
+# Compile the actual keyboard fallback path at one explicitly measured point.
+option(MODAVD_EXTRAS_KEYBOARD_MEASURE "Build isolated keyboard pacing measurement library" OFF)
+if(MODAVD_EXTRAS_KEYBOARD_MEASURE)
+  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "Keyboard measurement requires the hosted Linux emulator runner")
+  endif()
+  set(MODAVD_MEASURE_KEYBOARD_CHUNK "4" CACHE STRING "Test characters per console command")
+  set(MODAVD_MEASURE_KEYBOARD_GAP_MS "4" CACHE STRING "Test gap in milliseconds")
+  if(NOT MODAVD_MEASURE_KEYBOARD_CHUNK MATCHES "^[124]$" OR
+     NOT MODAVD_MEASURE_KEYBOARD_GAP_MS MATCHES "^[1-9][0-9]?$")
+    message(FATAL_ERROR "Invalid keyboard measurement point")
+  endif()
+  add_library(modavd_extras_keyboard_measurement SHARED EXCLUDE_FROM_ALL ${MX_SOURCES})
+  target_include_directories(modavd_extras_keyboard_measurement PRIVATE include src)
+  target_compile_definitions(modavd_extras_keyboard_measurement PRIVATE MODAVD_EXTRAS_BUILD
+    MODAVD_EXTRAS_VERSION="${PROJECT_VERSION}" MX_KEYBOARD_MEASUREMENT
+    MX_MEASURE_KEYBOARD_CHUNK=${MODAVD_MEASURE_KEYBOARD_CHUNK}
+    MX_MEASURE_KEYBOARD_GAP_MS=${MODAVD_MEASURE_KEYBOARD_GAP_MS})
+  mx_link_system(modavd_extras_keyboard_measurement)
+endif()
+
 # The same code, linked statically into the MuMu-shaped shell and the tests.
 add_library(mx_core STATIC ${MX_SOURCES})
 target_include_directories(mx_core PUBLIC include src)

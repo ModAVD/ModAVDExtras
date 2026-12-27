@@ -6,5 +6,6 @@
     <application android:label="Extras CI Probe" android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen"
         android:allowBackup="false" android:hardwareAccelerated="true">
         <activity android:name=".Probe" android:exported="true" />
+        <activity android:name=".KeyboardProbe" android:exported="true" />
     </application>
 </manifest>

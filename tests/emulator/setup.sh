@@ -9,12 +9,29 @@ sudo apt-get update -qq
 sudo apt-get install -y --no-install-recommends libpulse0
 export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
 image='system-images;android-35;google_apis;x86_64'
-sdkmanager --install platform-tools emulator 'platforms;android-35' 'build-tools;35.0.0' "$image"
-emulator -accel-check
 out="$RUNNER_TEMP/extras-e2e"
 mkdir -p "$out" "$out/classes" "$out/dex" "$RUNNER_TEMP/extras-signing"
+if [[ "${SDK_LATEST:-false}" == true ]]; then
+    sdkmanager --install platform-tools emulator 'platforms;android-35' 'build-tools;35.0.0' "$image"
+else
+    sdkmanager --install platform-tools 'platforms;android-35' 'build-tools;35.0.0'
+    host_sdk="$ANDROID_HOME"
+    python3 -I tests/emulator/sdk.py "$host_sdk" "$RUNNER_TEMP/extras-sdk"
+    export ANDROID_HOME="$RUNNER_TEMP/extras-sdk" ANDROID_SDK_ROOT="$RUNNER_TEMP/extras-sdk"
+    export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+    printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\n' "$ANDROID_HOME" "$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
+    printf '%s\n%s\n' "$ANDROID_HOME/emulator" "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+fi
+emulator -accel-check
 emulator -version 2>&1 | tee "$out/emulator-version.txt"
-sdkmanager --list_installed >"$out/sdk-versions.txt"
+if [[ "${SDK_LATEST:-false}" != true ]]; then
+    expected_build=$(python3 -I -c 'import json; print(json.load(open("tests/emulator/sdk-lock.json"))["emulator"]["build_id"])')
+    if ! grep -Fq "(build_id $expected_build)" "$out/emulator-version.txt"; then
+        echo "EMULATOR VERSION CHANGED: expected build_id $expected_build" >&2
+        exit 1
+    fi
+fi
+sdkmanager --sdk_root="$ANDROID_HOME" --list_installed >"$out/sdk-versions.txt"
 # Create both physical sizes without modifying a running device's backing store.
 export ANDROID_AVD_HOME="$RUNNER_TEMP/extras-avds"
 mkdir -p "$ANDROID_AVD_HOME"
@@ -35,7 +52,7 @@ PY
 done
 tools="$ANDROID_HOME/build-tools/35.0.0"
 jar="$ANDROID_HOME/platforms/android-35/android.jar"
-javac --release 8 -classpath "$jar" -d "$out/classes" tests/emulator/Probe.java
+javac --release 8 -classpath "$jar" -d "$out/classes" tests/emulator/Probe.java tests/emulator/KeyboardProbe.java
 mapfile -t classes < <(find "$out/classes" -name '*.class')
 "$tools/d8" --lib "$jar" --min-api 23 --output "$out/dex" "${classes[@]}"
 "$tools/aapt2" link -I "$jar" --manifest tests/emulator/AndroidManifest.xml -o "$out/base.apk"
