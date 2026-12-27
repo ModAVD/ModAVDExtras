@@ -92,6 +92,7 @@ static struct {
     test_flag count;
     test_flag connections;
     test_flag drop_next; /* close without replying to the next command, this many times */
+    test_flag segmented;
     test_flag mute;      /* take connections and read, but never answer (MUTE_*) */
     test_flag stop;
     test_flag event_key;  /* the console has "event key" */
@@ -125,11 +126,24 @@ static void record(const char* line)
     }
 }
 
+/* Exercise line reassembly with ordinary successful protocol responses. */
+static void send_reply(sock_t c, const char* text)
+{
+    size_t len = strlen(text), pos = 0;
+    while (pos < len) {
+        int bytes = (int)(len - pos);
+        if (g_con.segmented && bytes > 3) bytes = 3;
+        int sent = (int)send(c, text + pos, bytes, 0);
+        if (sent <= 0) return;
+        pos += (size_t)sent;
+    }
+}
+
 static void serve_client(sock_t c)
 {
     static const char kBanner[] = "Android Console: fake\r\nOK\r\n";
     if (g_con.mute != MUTE_ALL) {
-        send(c, kBanner, (int)strlen(kBanner), 0);
+        send_reply(c, kBanner);
     }
     char buf[2048];
     int len = 0;
@@ -171,7 +185,7 @@ static void serve_client(sock_t c)
                 reply = g_con.ime_active ? "connected=1\r\nversion=1\r\ntextmode=0\r\nactive=1\r\nOK\r\n"
                                          : "connected=1\r\nversion=1\r\ntextmode=0\r\nactive=0\r\nOK\r\n";
             }
-            send(c, reply, (int)strlen(reply), 0);
+            send_reply(c, reply);
         }
     }
 }
@@ -676,6 +690,7 @@ static void test_parallel_callers(void)
     fake_frame f;
     modavd_handle h=open_fake(&f);
     if (!h) return;
+    g_con.segmented=1;
     g_con.event_key=1;
     CHECK(modavd_capabilities(h)&MODAVD_CAP_KEY);
     pthread_t threads[3];

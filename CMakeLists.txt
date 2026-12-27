@@ -105,3 +105,7 @@ if(NOT WIN32)
   set_tests_properties(lifecycle PROPERTIES TIMEOUT 90)
   target_compile_definitions(test_input PRIVATE _XOPEN_SOURCE=700)
 endif()
+
+add_executable(test_records tests/test_records.c)
+target_link_libraries(test_records PRIVATE mx_core)
+add_test(NAME valid_records COMMAND test_records)

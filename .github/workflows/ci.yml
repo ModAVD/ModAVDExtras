@@ -188,7 +188,7 @@ jobs:
           $env:PATH = (Split-Path $runtime) + ';' + $env:PATH
           cmake -S . -B checked -A x64 '-DCMAKE_C_FLAGS=/fsanitize=address' '-DCMAKE_EXE_LINKER_FLAGS=/INCREMENTAL:NO' '-DCMAKE_SHARED_LINKER_FLAGS=/INCREMENTAL:NO'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cmake --build checked --config Release --parallel 2
+          cmake --build checked --config RelWithDebInfo --parallel 2
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ctest --test-dir checked -C Release --no-tests=error --output-on-failure --timeout 150
+          ctest --test-dir checked -C RelWithDebInfo --no-tests=error --output-on-failure --timeout 150
           exit $LASTEXITCODE
