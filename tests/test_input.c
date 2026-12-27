@@ -96,6 +96,7 @@ static struct {
     test_flag mute;      /* take connections and read, but never answer (MUTE_*) */
     test_flag stop;
     test_flag event_key;  /* the console has "event key" */
+    test_flag bad_token; /* answer KO to "auth" */
     test_flag refuse;    /* answer KO to everything but "auth" and the two questions below */
     test_flag ime_active; /* "ime status": the host input method is connected and a text field has the focus */
 } g_con;
@@ -185,6 +186,9 @@ static void serve_client(sock_t c)
             else if (strcmp(last, "ime status") == 0) {
                 reply = g_con.ime_active ? "connected=1\r\nversion=1\r\ntextmode=0\r\nactive=1\r\nOK\r\n"
                                          : "connected=1\r\nversion=1\r\ntextmode=0\r\nactive=0\r\nOK\r\n";
+            }
+            else if (g_con.bad_token && strncmp(last, "auth ", 5) == 0) {
+                reply = "KO: authentication token does not match\r\n";
             }
             else if (g_con.refuse && strncmp(last, "auth ", 5) != 0) {
                 reply = "KO: refused\r\n";
@@ -668,6 +672,30 @@ static void test_no_reply(void)
     modavd_set_log(NULL, NULL);
 }
 
+/* The console refuses the token: no command was sent, so there is no answer to look into. */
+static void test_refused_token(void)
+{
+    fake_frame f;
+    modavd_handle h = open_fake(&f);
+    if (!h) {
+        return;
+    }
+    g_con.bad_token = 1;
+    g_con.event_key = 1;
+    CHECK(!(modavd_capabilities(h) & MODAVD_CAP_KEY));
+    CHECK_EQ(modavd_key(h, 0, 4, 1), MODAVD_E_IO);
+    CHECK_EQ(modavd_touch_down(h, 0, 0, 1, 1, 0), MODAVD_E_IO);
+    CHECK_EQ(modavd_input_text(h, "a"), MODAVD_E_IO);
+    for (int i = 0; i < g_con.count; ++i) {
+        CHECK(strncmp(g_con.lines[i], "auth ", 5) == 0);
+    }
+    g_con.bad_token = 0;
+    CHECK(modavd_capabilities(h) & MODAVD_CAP_KEY); /* asked again on the new session */
+    modavd_close(h);
+    fake_frame_destroy(&f);
+    stop_console();
+}
+
 /* What the user types is not for the log, also when the emulator refuses it. */
 static void test_refused_text_is_not_logged(void)
 {
@@ -694,6 +722,12 @@ static void test_refused_text_is_not_logged(void)
 }
 
 #ifdef _WIN32
+static DWORD WINAPI ask_capabilities(LPVOID arg)
+{
+    modavd_capabilities((modavd_handle)arg);
+    return 0;
+}
+
 static DWORD WINAPI touch_once(LPVOID arg)
 {
     return (DWORD)modavd_touch_down((modavd_handle)arg, 0, 0, 1, 1, 0);
@@ -714,12 +748,23 @@ static void test_touch_while_unmapping(void)
     CHECK(t != NULL);
     if (t) {
         CHECK_EQ(WaitForSingleObject(t, 300), WAIT_TIMEOUT);
+        /* The waiting touch must not hold the input lock: whoever holds
+         * shm_lock may be in a log callback that uses the handle. */
+        HANDLE other = CreateThread(NULL, 0, ask_capabilities, h, 0, NULL);
+        CHECK(other != NULL);
+        if (other) {
+            CHECK_EQ(WaitForSingleObject(other, 10000), WAIT_OBJECT_0);
+            CloseHandle(other);
+        }
     }
     mx_shm_close(&h->shm); /* as emulator_exited() does */
     ReleaseSRWLockExclusive((PSRWLOCK)&h->shm_lock);
     if (t) {
         DWORD rc = 0;
-        CHECK_EQ(WaitForSingleObject(t, 10000), WAIT_OBJECT_0);
+        if (WaitForSingleObject(t, 10000) != WAIT_OBJECT_0) {
+            fprintf(stderr, "the touch never came back\n");
+            exit(1); /* it still uses the handle */
+        }
         CHECK(GetExitCodeThread(t, &rc));
         CHECK_EQ((int)rc, MODAVD_E_NOT_READY);
         CloseHandle(t);
@@ -823,6 +868,7 @@ int main(void)
     test_keys_and_text_old_emulator();
     test_keys_new_emulator();
     test_no_reply();
+    test_refused_token();
     test_refused_text_is_not_logged();
 #ifdef _WIN32
     test_touch_while_unmapping();

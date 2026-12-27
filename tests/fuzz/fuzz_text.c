@@ -52,6 +52,10 @@ static void check_commit(const char* text, size_t len)
             ++done;
         }
         REQUIRE(p == text + done);
+        /* Cut inside a sequence only where no sequence can be. */
+        if ((p[0] & 0xc0) == 0x80 && n && !newline) {
+            REQUIRE(p - text >= 3 && (p[-1] & 0xc0) == 0x80 && (p[-2] & 0xc0) == 0x80 && (p[-3] & 0xc0) == 0x80);
+        }
     }
     REQUIRE(done == len);
 }

@@ -28,18 +28,40 @@
         }                                                                                                             \
     } while (0)
 
+/* A session's answers, split at 0xFF: the first is the greeting, every line
+ * sent opens the next one, as a console answers only what it was asked. What
+ * was not read of an answer is gone, and past its end nothing comes. */
+#define NEXT_ANSWER 0xFF
+
 static struct {
-    const uint8_t* in;
+    const uint8_t* rest; /* the answers not opened yet */
+    size_t rest_size;
+    int whole;           /* rest is a single answer, 0xFF and all */
+    const uint8_t* in;   /* the open answer */
     size_t left;
     unsigned step;  /* 0: as much as fits; else pieces of 1 to 5 bytes */
     unsigned calls;
     int time_out;   /* at the end of the input: 1 a timeout, 0 a closed connection */
 } g_feed;
 
-static void feed(const uint8_t* in, size_t size, unsigned step, int time_out)
+static void next_answer(void)
 {
-    g_feed.in = in;
-    g_feed.left = size;
+    const uint8_t* end = g_feed.whole || !g_feed.rest_size
+                             ? NULL
+                             : (const uint8_t*)memchr(g_feed.rest, NEXT_ANSWER, g_feed.rest_size);
+    g_feed.in = g_feed.rest;
+    g_feed.left = end ? (size_t)(end - g_feed.rest) : g_feed.rest_size;
+    size_t used = g_feed.left + (end ? 1 : 0);
+    g_feed.rest += used;
+    g_feed.rest_size -= used;
+}
+
+static void feed(const uint8_t* in, size_t size, int whole, unsigned step, int time_out)
+{
+    g_feed.rest = in;
+    g_feed.rest_size = size;
+    g_feed.whole = whole;
+    g_feed.left = 0;
     g_feed.step = step;
     g_feed.calls = 0;
     g_feed.time_out = time_out;
@@ -58,6 +80,7 @@ static int fake_connect(int s, const struct sockaddr* addr, socklen_t len)
     (void)s;
     (void)addr;
     (void)len;
+    next_answer();
     return 0;
 }
 
@@ -105,6 +128,7 @@ static ssize_t fake_send(int s, const void* buf, size_t n, int flags)
     const char* line = (const char*)buf;
     REQUIRE(n >= 2 && line[n - 2] == '\r' && line[n - 1] == '\n');
     REQUIRE(!memchr(line, '\r', n - 2) && !memchr(line, '\n', n - 2));
+    next_answer();
     return (ssize_t)n;
 }
 
@@ -129,6 +153,73 @@ static void check_log(int level, const char* msg, void* user)
     REQUIRE(!strstr(msg, TOKEN) && !strstr(msg, TYPED));
 }
 
+static mx_video_info g_frame = { 1280, 720, 60, 7, 1 };
+
+static int open_handle(struct modavd_instance* h)
+{
+    memset(h, 0, sizeof(*h));
+    h->shm.view = (const uint8_t*)&g_frame;
+    h->shm.size = sizeof(g_frame);
+    h->input = mx_input_create(5554);
+    return h->input != NULL;
+}
+
+#define S "\xff"
+#define HELLO "Android Console\r\nOK\r\n" S "OK\r\n" S
+#define HAS_KEY "KO: usage: event key <code> <0|1>\r\n" S
+#define IME_ON "connected=1\r\nactive=1\r\nOK\r\n" S
+#define IME_OFF "connected=1\r\nactive=0\r\nOK\r\n" S
+
+/* Ordinary sessions with their results, in one piece and in small ones. If
+ * these do not reach the commands, the fuzzing below does not either. */
+static void known_sessions(void)
+{
+    static const struct {
+        const char* answers;
+        int op; /* 0 capabilities, 1 key BACK, 2 text, 3 text beyond ASCII, 4 touch */
+        int want;
+    } kSessions[] = {
+        { HELLO HAS_KEY, 0, MODAVD_CAP_KEY },
+        { HELLO "help\r\nKO:  bad sub-command\r\n", 0, 0 },
+        { HELLO HAS_KEY "OK\r\n", 1, MODAVD_OK },
+        { HELLO HAS_KEY "KO: refused\r\n", 1, MODAVD_E_IO },
+        { HELLO IME_ON "OK\r\n", 2, MODAVD_OK },
+        { HELLO IME_ON "KO: refused\r\n", 2, MODAVD_E_IO },
+        { HELLO IME_ON "OK\r\n", 3, MODAVD_OK },
+        { HELLO IME_OFF "OK\r\n" S "OK\r\n", 2, MODAVD_OK },
+        { HELLO IME_OFF, 3, MODAVD_E_UNSUPPORTED },
+        /* what comes after the status line is not part of the answer */
+        { HELLO "connected=1\r\nOK\r\nactive=1\r\n" S, 3, MODAVD_E_UNSUPPORTED },
+        { HELLO "OK\r\n", 4, MODAVD_OK },
+        { HELLO "KO: refused\r\n", 4, MODAVD_E_IO },
+        { "Android Console\r\nOK\r\n" S "KO: bad token\r\n", 0, 0 },
+        { "Android Console\r\nOK\r\n" S "KO: bad token\r\n", 1, MODAVD_E_IO },
+        { "KO: go away\r\n", 4, MODAVD_E_IO },
+        { "", 4, MODAVD_E_NO_REPLY },
+        { HELLO, 4, MODAVD_E_NO_REPLY },
+    };
+    for (size_t i = 0; i < sizeof(kSessions) / sizeof(kSessions[0]); ++i) {
+        for (unsigned step = 0; step < 5; ++step) {
+            struct modavd_instance h;
+            REQUIRE(open_handle(&h));
+            feed((const uint8_t*)kSessions[i].answers, strlen(kSessions[i].answers), 0, step, 0);
+            int got;
+            switch (kSessions[i].op) {
+            case 0: got = (int)mx_input_capabilities(h.input); break;
+            case 1: got = modavd_key(&h, 0, 4, 1); break;
+            case 2: got = modavd_input_text(&h, TYPED "abc"); break;
+            case 3: got = modavd_input_text(&h, TYPED "\xe4\xb8\xad"); break;
+            default: got = modavd_touch_down(&h, 0, 0, 1, 1, 0); break;
+            }
+            if (got != kSessions[i].want) {
+                fprintf(stderr, "session %zu, step %u: got %d, want %d\n", i, step, got, kSessions[i].want);
+                abort();
+            }
+            mx_input_destroy(h.input);
+        }
+    }
+}
+
 int LLVMFuzzerInitialize(int* argc, char*** argv)
 {
     (void)argc;
@@ -141,11 +232,12 @@ int LLVMFuzzerInitialize(int* argc, char*** argv)
     REQUIRE(f && fputs(TOKEN "\n", f) >= 0 && fclose(f) == 0);
     REQUIRE(setenv("HOME", home, 1) == 0);
     modavd_set_log(check_log, NULL);
+    known_sessions();
     return 0;
 }
 
-/* The answer to one command, by the lines alone. */
-static int expected(const uint8_t* in, size_t size)
+/* The answer to one command, by the lines alone; *end is where it ends. */
+static int expected(const uint8_t* in, size_t size, size_t* end)
 {
     size_t limit = size < 4095 ? size : 4095, line = 0;
     for (size_t i = 0; i < limit; ++i) {
@@ -156,6 +248,7 @@ static int expected(const uint8_t* in, size_t size)
         if (n && in[i - 1] == '\r') {
             --n;
         }
+        *end = i + 1;
         if (n >= 2 && (n == 2 || in[line + 2] == ':' || in[line + 2] == ' ')) {
             if (in[line] == 'O' && in[line + 1] == 'K') {
                 return MODAVD_OK;
@@ -176,10 +269,16 @@ static void check_query(const uint8_t* in, size_t size, unsigned step, int time_
     if (!reply) {
         return;
     }
-    feed(in, size, step, time_out);
+    feed(in, size, 1, step, time_out);
     int rc = mx_console_query(&c, "event key", reply, cap);
-    REQUIRE(rc == expected(in, size));
-    REQUIRE(!cap || memchr(reply, '\0', cap));
+    size_t end = 0;
+    REQUIRE(rc == expected(in, size, &end));
+    if (cap && rc != MODAVD_E_NO_REPLY) {
+        /* The bytes up to the end of the status line, cut at a zero byte or at cap. */
+        size_t want = strnlen((const char*)in, end);
+        want = want < cap ? want : cap - 1;
+        REQUIRE(strlen(reply) == want && !memcmp(reply, in, want));
+    }
     REQUIRE((c.sock == -1) == (rc == MODAVD_E_NO_REPLY));
     free(reply);
 }
@@ -205,16 +304,11 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     check_query(data, size, 0, time_out, ops[0]);
     check_query(data, size, step | 1u, time_out, ops[0]);
 
-    mx_video_info vi = { 1280, 720, 60, 7, 1 };
     struct modavd_instance h;
-    memset(&h, 0, sizeof(h));
-    h.shm.view = (const uint8_t*)&vi;
-    h.shm.size = sizeof(vi);
-    h.input = mx_input_create(5554);
-    if (!h.input) {
+    if (!open_handle(&h)) {
         return 0;
     }
-    feed(data, size, step, time_out);
+    feed(data, size, 0, step, time_out);
     for (int i = 0; i < 4; ++i) {
         int arg = ops[i] >> 3;
         switch (ops[i] & 7) {

@@ -27,11 +27,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "configure failed" }
           cmake --build build --config Release
           if ($LASTEXITCODE -ne 0) { throw "build failed" }
-          ctest --test-dir build -C Release --output-on-failure
+          ctest --test-dir build -C Release --no-tests=error --output-on-failure
           if ($LASTEXITCODE -ne 0) { throw "tests failed" }
           # Print diagnostic checksums for the Windows artifacts.
           Get-ChildItem build\Release\*.dll | Sort-Object Name | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name }
       - name: Compare PE exports, including the exact compatibility surface
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: python tests/check_release_abi.py build/Release
       - name: Upload the Windows libraries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -60,7 +62,7 @@ jobs:
           set -euo pipefail
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build
-          ctest --test-dir build --output-on-failure
+          ctest --test-dir build --no-tests=error --output-on-failure
           # Print a diagnostic checksum and what the library needs from the system.
           cd build
           if [ "$RUNNER_OS" = macOS ]; then
@@ -73,6 +75,8 @@ jobs:
           cmake -E sha256sum "$lib"
 
       - name: Compare published exports and native ABI
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: python3 tests/check_release_abi.py build
 
   privacy:

@@ -63,11 +63,12 @@ static void CALLBACK emulator_exited(PVOID ctx, BOOLEAN timed_out)
     (void)timed_out;
     struct modavd_instance* h = (struct modavd_instance*)ctx;
     AcquireSRWLockExclusive((PSRWLOCK)&h->shm_lock);
-    if (h->shm.view) {
-        mx_log(MODAVD_LOG_INFO, "port=%d: the emulator exited, released its shared memory", h->console_port);
-        mx_shm_close(&h->shm);
-    }
+    int mapped = h->shm.view != NULL;
+    mx_shm_close(&h->shm);
     ReleaseSRWLockExclusive((PSRWLOCK)&h->shm_lock);
+    if (mapped) {
+        mx_log(MODAVD_LOG_INFO, "port=%d: the emulator exited, released its shared memory", h->console_port);
+    }
 }
 
 static int watch_emulator(struct modavd_instance* h, unsigned long pid)

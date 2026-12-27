@@ -14,8 +14,9 @@ def frame(width, height, fmt=2, flags=EXACT_SIMD, region=None, fps=60, number=7,
             bytes(range(1, 252)))
 
 
-def console(ops, replies, text=b"ab", step=0):
-    return bytes([0, step, len(text), *ops]) + text + replies
+def console(ops, answers, text=b"ab", step=0):
+    """answers: the greeting, then one for every line the library sends"""
+    return bytes([0, step, len(text), *ops]) + text + b"\xff".join(answers)
 
 
 GREETING = b"Android Console: Authentication required\r\nOK\r\n"
@@ -36,11 +37,12 @@ SEEDS = {
         "中".encode() * 200, b"x" * 479 + "中!".encode(), b"\x80" * 600, b"a" + b"\xbf" * 1000 + b"\n",
     ],
     "console": [
-        console((0, 9, 4, 6), GREETING + OK + KEY + OK * 6),
-        console((3, 2, 3, 7), GREETING + OK + IME + OK * 6, step=3),
-        console((3, 0, 0, 0), GREETING + OK + b"active=0\r\nOK\r\n" + b"KO: refused\r\n"),
-        console((4, 5, 12, 0), GREETING + OK * 3 + b"KO usage: x\r\n" + b"OK: done\r\n"),
-        console((0, 0, 0, 0), b"KO: go away\r\n"), console((1, 1, 1, 1), b"x" * 5000), console((0, 3, 4, 1), b""),
+        console((0, 9, 4, 6), [GREETING, OK, KEY] + [OK] * 6),
+        console((3, 2, 3, 7), [GREETING, OK, IME, OK, IME, OK, IME] + [OK] * 6, step=3),
+        console((3, 0, 0, 0), [GREETING, OK, b"active=0\r\nOK\r\n", b"KO: refused\r\n", KEY]),
+        console((4, 5, 12, 0), [GREETING, OK, OK, OK, b"KO usage: x\r\n", b"OK: done\r\n"]),
+        console((0, 9, 3, 4), [GREETING, b"KO: bad token\r\n"] * 4),
+        console((0, 0, 0, 0), [b"KO: go away\r\n"]), console((1, 1, 1, 1), [b"x" * 5000]), console((0, 3, 4, 1), []),
     ],
 }
 

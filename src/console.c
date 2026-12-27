@@ -126,8 +126,11 @@ static int read_until_ok(mx_socket s, char* buf, int cap, int* err)
             int count = end - line;
             /* "OK" and "KO: reason", but some commands say "OK: ..." or "KO usage: ...". */
             if (count >= 2 && (count == 2 || buf[line + 2] == ':' || buf[line + 2] == ' ')) {
-                if (memcmp(buf + line, "OK", 2) == 0) return 1;
-                if (memcmp(buf + line, "KO", 2) == 0) return 0;
+                int ok = memcmp(buf + line, "OK", 2) == 0;
+                if (ok || memcmp(buf + line, "KO", 2) == 0) {
+                    buf[scanned] = '\0'; /* the reply ends here, whatever came with it */
+                    return ok;
+                }
             }
             line = scanned;
         }

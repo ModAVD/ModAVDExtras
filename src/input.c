@@ -106,6 +106,9 @@ struct mx_input* mx_input_create(int console_port)
  * (the emulator restarted, or closed an idle session). Caller holds the lock. */
 static int query_locked(struct mx_input* in, const char* command, char* reply, size_t cap)
 {
+    if (cap) {
+        reply[0] = '\0'; /* opening the session can fail before anything is asked */
+    }
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (in->console.sock == -1) {
             int rc = mx_console_open(in->port, MX_INPUT_TIMEOUT_MS, &in->console);
@@ -195,7 +198,13 @@ static int touch(modavd_handle h, int display, int action, int contact, int x, i
     uint32_t bit = 1u << contact;
     char cmd[256];
     int rc = MODAVD_OK;
+    int w = 0, hgt = 0;
 
+    /* Before the input lock: on Windows this waits for shm_lock, whose holder
+     * may be in the caller's log callback, which may use this handle. */
+    if (action != MX_TOUCH_UP) {
+        display_size(h, &w, &hgt);
+    }
     mx_mutex_lock(&in->lock);
     if (action == MX_TOUCH_UP) {
         /* Lifting a contact that is not down sends nothing. */
@@ -208,8 +217,6 @@ static int touch(modavd_handle h, int display, int action, int contact, int x, i
         return rc;
     }
 
-    int w = 0, hgt = 0;
-    display_size(h, &w, &hgt);
     if (w <= 0 || hgt <= 0) {
         mx_mutex_unlock(&in->lock);
         return MODAVD_E_NOT_READY;
@@ -466,7 +473,7 @@ static int key_command_locked(struct mx_input* in)
     /* Without arguments it presses nothing: the usage if the command is there, "bad sub-command" if not. */
     char reply[512];
     int rc = query_locked(in, "event key", reply, sizeof(reply));
-    if (rc == MODAVD_E_NOT_FOUND || rc == MODAVD_E_NO_REPLY) {
+    if (in->console.sock == -1) { /* not asked: no session, or the token was refused */
         return rc;
     }
     in->key_cmd = strstr(reply, "usage: event key") ? 1 : -1;
@@ -478,7 +485,7 @@ static int ime_ready_locked(struct mx_input* in)
 {
     char reply[512];
     int rc = query_locked(in, "ime status", reply, sizeof(reply));
-    if (rc == MODAVD_E_NOT_FOUND || rc == MODAVD_E_NO_REPLY) {
+    if (in->console.sock == -1) {
         return rc;
     }
     return rc == MODAVD_OK && strstr(reply, "connected=1") && strstr(reply, "active=1");
