@@ -1,0 +1,62 @@
+name: Fuzz
+
+on:
+  pull_request:
+  schedule:
+    - cron: '30 3 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fuzz:
+    name: Fuzz / ${{ matrix.target }}
+    if: github.event_name != 'schedule' || github.repository == 'ModAVD/ModAVDExtras'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [frame, text, console]
+    steps:
+      - name: Checkout without persistent credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build with libFuzzer, ASan and UBSan
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cmake -S . -B fuzz -DCMAKE_C_COMPILER=clang -DCMAKE_BUILD_TYPE=RelWithDebInfo -DMODAVD_EXTRAS_FUZZ=ON
+          cmake --build fuzz --parallel 4 --target "fuzz_$TARGET"
+          python3 -B tests/fuzz/make_seeds.py seeds
+      # A pull request gets three minutes a target, the weekly run forty.
+      - name: Fuzz
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          FUZZ_SECONDS: ${{ github.event_name == 'pull_request' && '180' || '2400' }}
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          set -euo pipefail
+          mkdir -p corpus crashes
+          "fuzz/fuzz_$TARGET" -max_total_time="$FUZZ_SECONDS" -timeout=10 -max_len=8192 -print_final_stats=1 \
+            -artifact_prefix=crashes/ corpus "seeds/$TARGET" 2>&1 | tee fuzz.log
+          # A target that returns at once or never starts must not pass.
+          units=$(sed -n 's/^stat::number_of_executed_units: *//p' fuzz.log)
+          echo "$TARGET: ${units:-0} inputs"
+          test "${units:-0}" -ge 5000
+      - name: Upload the input that failed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: crashes/
+          if-no-files-found: ignore

@@ -476,9 +476,8 @@ int mx_copy_frame(const mx_shm* shm, uint32_t format, uint32_t flags, int simd, 
     int seqlock = (vi->fps & MX_FPS_SEQLOCK) != 0;
     uint32_t w = vi->width;
     uint32_t h = vi->height;
-    if (h > INT32_MAX || w > (uint32_t)INT32_MAX / (uint32_t)bpp ||
-        (h && w > (shm->size - MX_HEADER_SIZE) / 4u / h)) {
-        return MODAVD_E_RESIZED;
+    if (h > INT32_MAX || w > (uint32_t)INT32_MAX / (uint32_t)bpp) {
+        return MODAVD_E_RESIZED; /* no emulator has such a display, and info could not say it */
     }
     info->width = (int32_t)w;
     info->height = (int32_t)h;
@@ -491,6 +490,10 @@ int mx_copy_frame(const mx_shm* shm, uint32_t format, uint32_t flags, int simd, 
      * can wrap to zero, and a published static frame need not advance. */
     if (w == 0 || h == 0 || (info->timestamp_us == 0 && !(flags & MX_CAPTURE_UNPUBLISHED))) {
         return MODAVD_E_NOT_READY;
+    }
+    /* Divide: width * height * 4 can overflow 64 bits. info holds the new size. */
+    if (w > (shm->size - MX_HEADER_SIZE) / 4u / h) {
+        return MODAVD_E_RESIZED;
     }
     if (!buf || buf_size == 0) {
         return MODAVD_OK;
@@ -568,6 +571,29 @@ int mx_capture_frame(struct modavd_instance* h, uint32_t format, uint32_t flags,
 #else
     return mx_copy_frame(&h->shm, format, flags, h->simd, buf, buf_size, info);
 #endif
+}
+
+size_t mx_read_header(struct modavd_instance* h, mx_video_info* out)
+{
+    size_t size = 0;
+    memset(out, 0, sizeof(*out));
+#ifdef _WIN32
+    /* emulator_exited() may unmap the region at any time. */
+    AcquireSRWLockShared((PSRWLOCK)&h->shm_lock);
+#endif
+    if (h->shm.view && h->shm.size >= MX_HEADER_SIZE) {
+        const volatile mx_video_info* vi = (const volatile mx_video_info*)h->shm.view;
+        out->width = vi->width;
+        out->height = vi->height;
+        out->fps = vi->fps;
+        out->frame_number = vi->frame_number;
+        out->ts_us = vi->ts_us;
+        size = h->shm.size;
+    }
+#ifdef _WIN32
+    ReleaseSRWLockShared((PSRWLOCK)&h->shm_lock);
+#endif
+    return size;
 }
 
 int modavd_capture(modavd_handle h, int display, uint32_t format, uint32_t flags, void* buf, size_t buf_size,

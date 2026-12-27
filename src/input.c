@@ -127,7 +127,12 @@ static int send_locked(struct mx_input* in, const char* command)
 {
     int rc = query_locked(in, command, NULL, 0);
     if (rc == MODAVD_E_IO) {
-        mx_log(MODAVD_LOG_WARN, "console %d: %s -> KO", in->port, command);
+        /* Only the command's name: the rest may be text the user typed. */
+        size_t name = strcspn(command, " ");
+        if (command[name]) {
+            name += 1 + strcspn(command + name + 1, " ");
+        }
+        mx_log(MODAVD_LOG_WARN, "console %d: %.*s -> KO", in->port, (int)name, command);
     }
     return rc;
 }
@@ -169,9 +174,10 @@ void mx_input_destroy(struct mx_input* in)
 /* Display size from the shared frame header; 0 when nothing was published. */
 static void display_size(modavd_handle h, int* w, int* hgt)
 {
-    const volatile mx_video_info* vi = (const volatile mx_video_info*)h->shm.view;
-    *w = vi ? (int)vi->width : 0;
-    *hgt = vi ? (int)vi->height : 0;
+    mx_video_info vi;
+    mx_read_header(h, &vi);
+    *w = vi.width <= INT32_MAX ? (int)vi.width : 0;
+    *hgt = vi.height <= INT32_MAX ? (int)vi.height : 0;
 }
 
 static int touch(modavd_handle h, int display, int action, int contact, int x, int y, int pressure)
@@ -415,9 +421,15 @@ int mx_text_commit_command(char* buf, size_t cap, const char** text, int* newlin
         ++len;
     }
     if (p[len] && p[len] != '\n') {
-        /* Cut in front of a UTF-8 sequence, not inside one. */
-        while (len > 0 && ((unsigned char)p[len] & 0xc0) == 0x80) {
-            --len;
+        /* Cut in front of a UTF-8 sequence, not inside one. A sequence has at
+         * most three continuation bytes; more are not UTF-8 and are cut
+         * anywhere, so that every call takes something. */
+        size_t cut = len;
+        while (len - cut < 3 && ((unsigned char)p[cut] & 0xc0) == 0x80) {
+            --cut;
+        }
+        if (((unsigned char)p[cut] & 0xc0) != 0x80) {
+            len = cut;
         }
     }
     int n = 0;

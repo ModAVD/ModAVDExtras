@@ -106,7 +106,7 @@ The unit tests need no emulator: they use a fake shared memory built in the same
 
 Measuring capture latency on a ModAVD instance is done by the maintainer on a local machine, and the result is written in the pull request.
 
-PR CI checks the full suite under Linux ASan/UBSan, Linux TSan, and MSVC ASan. Linux ARM64 runs a byte-for-byte reference for vector conversions, tails and unaligned buffers. Instrumentation is confined to separate CI build directories. The suite also checks bounded frames, UTF-8 round trips, concurrent capture/touch/key users, producer replacement and handle lifetimes. Native artifacts are compared with the latest stable release; on Linux a client built with its header opens a shared frame and checks its pixels against the candidate library.
+PR CI checks the full suite under Linux ASan/UBSan, Linux TSan, and MSVC ASan. Linux ARM64 runs a byte-for-byte reference for vector conversions, tails and unaligned buffers. Instrumentation is confined to separate CI build directories. The suite also checks bounded frames, UTF-8 round trips, concurrent capture/touch/key users, producer replacement and handle lifetimes. `tests/fuzz/` holds fuzz targets (any frame header, text and console reply): three minutes each on every PR, forty every week. Native artifacts are compared with the latest stable release; on Linux a client built with its header opens a shared frame and checks its pixels against the candidate library.
 
 ## Independent releases
 

@@ -96,6 +96,7 @@ static struct {
     test_flag mute;      /* take connections and read, but never answer (MUTE_*) */
     test_flag stop;
     test_flag event_key;  /* the console has "event key" */
+    test_flag refuse;    /* answer KO to everything but "auth" and the two questions below */
     test_flag ime_active; /* "ime status": the host input method is connected and a text field has the focus */
 } g_con;
 
@@ -184,6 +185,9 @@ static void serve_client(sock_t c)
             else if (strcmp(last, "ime status") == 0) {
                 reply = g_con.ime_active ? "connected=1\r\nversion=1\r\ntextmode=0\r\nactive=1\r\nOK\r\n"
                                          : "connected=1\r\nversion=1\r\ntextmode=0\r\nactive=0\r\nOK\r\n";
+            }
+            else if (g_con.refuse && strncmp(last, "auth ", 5) != 0) {
+                reply = "KO: refused\r\n";
             }
             send_reply(c, reply);
         }
@@ -467,6 +471,15 @@ static void test_key_and_text_commands(void)
     CHECK_EQ(newline, 0);
     CHECK(mx_text_commit_command(big, sizeof(big), &p, &newline) > 0);
     CHECK_STR(big, "ime commit \xe4\xb8\xad!");
+
+    /* not UTF-8: continuation bytes only. Every call must take some of them,
+     * or modavd_input_text() never returns. */
+    char broken[2 * MX_COMMIT_CHUNK + 8];
+    memset(broken, 0x80, sizeof(broken) - 1);
+    broken[sizeof(broken) - 1] = '\0';
+    p = broken;
+    CHECK_EQ(mx_text_commit_command(big, sizeof(big), &p, &newline), 11 + MX_COMMIT_CHUNK);
+    CHECK_EQ(p - broken, MX_COMMIT_CHUNK);
 }
 
 /* Opens a handle on the fake console and frame; NULL (and a failure counted) if that fails. */
@@ -655,6 +668,68 @@ static void test_no_reply(void)
     modavd_set_log(NULL, NULL);
 }
 
+/* What the user types is not for the log, also when the emulator refuses it. */
+static void test_refused_text_is_not_logged(void)
+{
+    fake_frame f;
+    modavd_handle h = open_fake(&f);
+    if (!h) {
+        return;
+    }
+    g_log[0] = '\0';
+    modavd_set_log(log_sink, NULL);
+    g_con.refuse = 1;
+    CHECK_EQ(modavd_input_text(h, "hunter2"), MODAVD_E_IO);
+    CHECK_STR(g_con.lines[g_con.count - 1], "event text hunt");
+    CHECK(strstr(g_log, "event text -> KO") != NULL);
+    g_con.ime_active = 1;
+    CHECK_EQ(modavd_input_text(h, "hunter2"), MODAVD_E_IO);
+    CHECK_STR(g_con.lines[g_con.count - 1], "ime commit hunter2");
+    CHECK(strstr(g_log, "ime commit -> KO") != NULL);
+    CHECK(strstr(g_log, "hunt") == NULL);
+    modavd_set_log(NULL, NULL);
+    modavd_close(h);
+    fake_frame_destroy(&f);
+    stop_console();
+}
+
+#ifdef _WIN32
+static DWORD WINAPI touch_once(LPVOID arg)
+{
+    return (DWORD)modavd_touch_down((modavd_handle)arg, 0, 0, 1, 1, 0);
+}
+
+/* The emulator exits while a touch is on its way: the thread that notices
+ * unmaps the frame under shm_lock, so the touch must read the display size
+ * under it too, and finds no mapping instead of a freed one. */
+static void test_touch_while_unmapping(void)
+{
+    fake_frame f;
+    modavd_handle h = open_fake(&f);
+    if (!h) {
+        return;
+    }
+    AcquireSRWLockExclusive((PSRWLOCK)&h->shm_lock);
+    HANDLE t = CreateThread(NULL, 0, touch_once, h, 0, NULL);
+    CHECK(t != NULL);
+    if (t) {
+        CHECK_EQ(WaitForSingleObject(t, 300), WAIT_TIMEOUT);
+    }
+    mx_shm_close(&h->shm); /* as emulator_exited() does */
+    ReleaseSRWLockExclusive((PSRWLOCK)&h->shm_lock);
+    if (t) {
+        DWORD rc = 0;
+        CHECK_EQ(WaitForSingleObject(t, 10000), WAIT_OBJECT_0);
+        CHECK(GetExitCodeThread(t, &rc));
+        CHECK_EQ((int)rc, MODAVD_E_NOT_READY);
+        CloseHandle(t);
+    }
+    modavd_close(h);
+    fake_frame_destroy(&f);
+    stop_console();
+}
+#endif
+
 /* One shared handle, independent capture, contact and key users; each worker
  * reports privately and the main thread observes results only after join. */
 typedef struct parallel_arg { modavd_handle handle; unsigned kind; int failed; } parallel_arg;
@@ -748,6 +823,10 @@ int main(void)
     test_keys_and_text_old_emulator();
     test_keys_new_emulator();
     test_no_reply();
+    test_refused_text_is_not_logged();
+#ifdef _WIN32
+    test_touch_while_unmapping();
+#endif
     test_parallel_callers();
 #ifdef _WIN32
     WSACleanup();
