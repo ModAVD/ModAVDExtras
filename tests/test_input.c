@@ -775,9 +775,13 @@ static void test_touch_while_unmapping(void)
         exit(1); /* both threads may still use the handle */
     }
     CloseHandle(other);
+    /* Let the touch go on while shm_lock is still held: it must wait for the
+     * lock. Without it the read would run into the unmapping. */
+    CHECK(SetEvent(header_continue));
+    CHECK_EQ(WaitForSingleObject(t, 300), WAIT_TIMEOUT);
     mx_shm_close(&h->shm); /* as emulator_exited() does */
     ReleaseSRWLockExclusive((PSRWLOCK)&h->shm_lock);
-    if (!SetEvent(header_continue) || WaitForSingleObject(t, 10000) != WAIT_OBJECT_0) {
+    if (WaitForSingleObject(t, 10000) != WAIT_OBJECT_0) {
         fprintf(stderr, "the touch never came back\n");
         exit(1);
     }

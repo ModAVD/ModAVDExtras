@@ -553,7 +553,8 @@ def dynamic_capture(lib, guest):
                 info, pixels = result
                 matches = [(index, pixel_error(pixels, p, RGBA, False, w, h)) for index, p in enumerate(patterns)]
                 matches = [(index, diff) for index, diff in matches if diff is not None]
-                check(len(matches) == 1, "dynamic successful capture is not exactly one whole known frame (tear or corruption)")
+                check(len(matches) == 1, "dynamic capture is not exactly one whole known frame: corrupted, or torn. "
+                      "The stock emulator's plain frame counter cannot show every torn frame (mx_internal.h)")
                 phase, error = matches[0]
                 errors.append(error)
                 if numbers:
@@ -620,7 +621,8 @@ def input_check(lib, guest):
             for pointer, (x, y, p) in expected.items():
                 check(pointer in actual, f"missing pointer {pointer}")
                 ax, ay, ap = actual[pointer]
-                if not (abs(ax-x) <= 2 and abs(ay-y) <= 2 and abs(ap-p) <= 0.03):
+                # The axis has 32767 steps, so rounding costs well under 0.1 pixel here.
+                if not (abs(ax-x) <= 0.25 and abs(ay-y) <= 0.25 and abs(ap-p) <= 0.03):
                     # Do not search for a different event or retry an input.
                     # V contains view origin, local x/y, raw display x/y.
                     log(f"viewport evidence (origin, local, raw): {guest.events('V')[-3:]}")
@@ -697,11 +699,11 @@ def input_check(lib, guest):
                coordinate_space="Android MotionEvent raw display coordinates",
                viewport_origins=sorted({tuple(map(int, e.split()[:2])) for e in guest.events("V")}),
                all_released=True, ascii=phrase,
-               key_down_and_up=True, unsupported_home_and_non_ascii=True, coordinate_tolerance_pixels=2,
+               key_down_and_up=True, unsupported_home_and_non_ascii=True, coordinate_tolerance_pixels=0.25,
                pressure_tolerance=0.03)
         if MUTATE:
             x, y = w//3, h//3
-            check(lib.touch_down_(handle, 0, 0, x+50, y, 512) == OK, "mutant touch failed to send")
+            check(lib.touch_down_(handle, 0, 0, x+1, y, 512) == OK, "mutant touch failed to send")
             event = next_event(guest, "T", touch_cursor, lambda e: e[0] == 0, "mutant touch")
             mutation_check("input", lambda: coordinates(event[2], {event[1]: (x, y, 0.5)}))
             check(lib.touch_release_all_(handle) == OK, "mutant contact cleanup failed")
