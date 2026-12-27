@@ -33,27 +33,22 @@ def catalog_record(spec):
                 continue
             checksum = complete[0].getElementsByTagName("checksum")[0]
             size = int(complete[0].getElementsByTagName("size")[0].firstChild.data)
-            # Preserve the SDK catalog's namespaces and type-details, without
-            # any archives/channels, in localPackage form for avdmanager.
+            # Keep the actual local-package descriptor, not the full catalog
+            # or its licenses. The installation uses the SDK platform's
+            # original android-sdk-license from the runner.
             local = minidom.Document()
-            root = local.createElement(dom.documentElement.tagName)
-            for attr in dom.documentElement.attributes.values():
-                if attr.name.startswith("xmlns"):
-                    root.setAttribute(attr.name, attr.value)
-            local.appendChild(root)
-            for license_node in dom.getElementsByTagName("license"):
-                root.appendChild(local.importNode(license_node, True))
             pkg = local.createElement("localPackage")
+            pkg.setAttribute("xmlns:xsi", "http://www.w3.org/2001/XMLSchema-instance")
             pkg.setAttribute("path", spec["package"])
             pkg.setAttribute("obsolete", "false")
             for child in package.childNodes:
                 if child.nodeType == child.ELEMENT_NODE and child.localName in (
                         "type-details", "revision", "display-name", "uses-license", "dependencies"):
                     pkg.appendChild(local.importNode(child, True))
-            root.appendChild(pkg)
+            local.appendChild(pkg)
             return {"catalog_digest": checksum.firstChild.data.strip(),
                     "catalog_algorithm": checksum.getAttribute("type") or "sha1",
-                    "size": size, "package_xml": local.toxml()}
+                    "size": size, "package_xml": pkg.toxml()}
     raise RuntimeError(f"EMULATOR VERSION CHANGED: catalog has no fixed archive {name}")
 
 
@@ -89,6 +84,30 @@ def download(spec, destination, initial):
     return result
 
 
+def local_metadata(host, spec):
+    # sdkmanager already installed API 35 under its normal SDK license. Preserve
+    # that actual official license/reference in the manually installed package
+    # descriptor. Use the local repository namespace, not the remote catalog root.
+    package = minidom.parseString(spec["package_xml"]).documentElement
+    ref = package.getElementsByTagName("uses-license")[0].getAttribute("ref")
+    platform = minidom.parse(str(host / "platforms" / "android-35" / "package.xml"))
+    license_node = next(node for node in platform.getElementsByTagName("license")
+                        if node.getAttribute("id") == ref)
+    doc = minidom.Document()
+    root = doc.createElement("common:repository")
+    for prefix, uri in {
+        "common": "http://schemas.android.com/repository/android/common/01",
+        "generic": "http://schemas.android.com/repository/android/generic/01",
+        "sys-img": "http://schemas.android.com/sdk/android/repo/sys-img2/01",
+        "xsi": "http://www.w3.org/2001/XMLSchema-instance",
+    }.items():
+        root.setAttribute("xmlns:" + prefix, uri)
+    doc.appendChild(root)
+    root.appendChild(doc.importNode(license_node, True))
+    root.appendChild(doc.importNode(package, True))
+    return doc.toxml()
+
+
 def main():
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_OS") != "Linux":
         raise RuntimeError("SDK preparation is CI-only")
@@ -115,7 +134,7 @@ def main():
         archive = archives / spec["url"].rsplit("/", 1)[-1]
         # unzip preserves the executable mode of the official Linux binaries.
         subprocess.run(["unzip", "-q", str(archive), "-d", str(target)], check=True)
-        (target / spec["root"] / "package.xml").write_text(spec["package_xml"])
+        (target / spec["root"] / "package.xml").write_text(local_metadata(host, spec))
         archive.unlink()
     archives.rmdir()
 

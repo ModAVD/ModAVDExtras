@@ -6,8 +6,11 @@
     "revision": "37.3.10",
     "build_id": "16970787",
     "root": "emulator",
-    "sha256": "",
-    "size": 0
+    "sha256": "a4405349d8a9c52136ab7861e5331dc40e85574bd91cb8889a298a2ff4c52e26",
+    "size": 350068887,
+    "catalog_digest": "5f7314368fc6c05c937f6991bb4106214dc389e7",
+    "catalog_algorithm": "sha1",
+    "package_xml": "<localPackage path=\"emulator\" obsolete=\"false\"><type-details xsi:type=\"generic:genericDetailsType\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" /><revision><major>37</major><minor>3</minor><micro>10</micro></revision><display-name>Android Emulator</display-name><uses-license ref=\"android-sdk-license\" /></localPackage>"
   },
   "image": {
     "url": "https://dl.google.com/android/repository/sys-img/google_apis/x86_64-35_r09.zip",
@@ -15,7 +18,10 @@
     "package": "system-images;android-35;google_apis;x86_64",
     "revision": "9",
     "root": "x86_64",
-    "sha256": "",
-    "size": 0
+    "sha256": "c67b9ba0ff5bc0eb6d046871bfa228af14d4d47b02f0cdae94f048e511b7566e",
+    "size": 1738815903,
+    "catalog_digest": "0103e6dab21290c4b9d16550a3ce99476f884eef",
+    "catalog_algorithm": "sha1",
+    "package_xml": "<localPackage path=\"system-images;android-35;google_apis;x86_64\" obsolete=\"false\"><type-details xsi:type=\"sys-img:sysImgDetailsType\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><api-level>35</api-level><tag><id>google_apis</id><display>Google APIs</display></tag><vendor><id>google</id><display>Google Inc.</display></vendor><abi>x86_64</abi></type-details><revision><major>9</major></revision><display-name>Google APIs Intel x86_64 Atom System Image</display-name><uses-license ref=\"android-sdk-license\" /><dependencies><dependency path=\"emulator\"><min-revision><major>33</major><minor>1</minor><micro>24</micro></min-revision></dependency></dependencies></localPackage>"
   }
 }

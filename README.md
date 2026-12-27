@@ -108,7 +108,7 @@ ctest --test-dir build --output-on-failure
 
 PR CI 在 Linux ASan/UBSan、Linux TSan 和 MSVC ASan 下运行全套测试。Linux ARM64 将向量转换（包括尾段和未对齐缓冲区）与独立逐像素参考逐字节比较。检查器只用于单独的 CI 构建目录。另测有界的合法帧、UTF-8 往返、并发截图与输入、生产者更换和句柄生命周期。`tests/fuzz/` 是模糊测试（任意帧头、文字和控制台回复），每个 PR 各跑 3 分钟，每周各跑 40 分钟。各平台与最新正式版附件比较导出项；Linux 用旧头文件编译客户端，在新库上开共享帧并核对像素。
 
-`tests/emulator/` 在 CI 上开官方 Android Emulator，用自写的小应用核对截图、触摸、按键和文字，并测模拟器退出、重启和换分辨率后重新打开。截图和应用画的图逐像素比较，只有渐变处的红绿两色允许差 1，这是模拟器共享画面时产生的，不是库的转换。官方模拟器没有 ModAVD 的帧序号、`event key` 和宿主输入法，这三样没有真模拟器覆盖。手动运行 CI 时勾选 `mutation`，会故意给出七种错误结果，确认都被查出。
+`tests/emulator/` 在 PR CI 上使用固定 build 和 SHA-256 的官方 Android Emulator 与镜像，每周另跑最新版而不阻塞 PR。自写小应用核对截图（含与 POSIX 原始共享帧逐字节比对）、触点、全部 ASCII 和长文字、常驻句柄与重开。共享帧的生成过程与应用图案存在可观测差异，仅实测渐变列及角标过渡区的红绿允许差 1，总数有限，纯色和蓝/alpha 精确。官方模拟器不含 ModAVD 的序列锁、`event key` 和宿主输入法，三者及 Windows/macOS 真设备未覆盖。手动 CI 的 `mutation` 给出九种错误结果并确认逐一被拒绝。
 
 ## 独立发版
 

@@ -24,11 +24,14 @@ else
 fi
 emulator -accel-check
 emulator -version 2>&1 | tee "$out/emulator-version.txt"
-if [[ "${SDK_LATEST:-false}" != true ]] && ! grep -Fq '(build_id 16970787)' "$out/emulator-version.txt"; then
-    echo 'EMULATOR VERSION CHANGED: expected build_id 16970787' >&2
-    exit 1
+if [[ "${SDK_LATEST:-false}" != true ]]; then
+    expected_build=$(python3 -I -c 'import json; print(json.load(open("tests/emulator/sdk-lock.json"))["emulator"]["build_id"])')
+    if ! grep -Fq "(build_id $expected_build)" "$out/emulator-version.txt"; then
+        echo "EMULATOR VERSION CHANGED: expected build_id $expected_build" >&2
+        exit 1
+    fi
 fi
-sdkmanager --list_installed >"$out/sdk-versions.txt"
+sdkmanager --sdk_root="$ANDROID_HOME" --list_installed >"$out/sdk-versions.txt"
 # Create both physical sizes without modifying a running device's backing store.
 export ANDROID_AVD_HOME="$RUNNER_TEMP/extras-avds"
 mkdir -p "$ANDROID_AVD_HOME"
