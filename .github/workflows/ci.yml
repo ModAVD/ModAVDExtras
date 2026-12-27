@@ -212,7 +212,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
-      ANDROID_AVD_HOME: ${{ runner.temp }}/extras-avds
       MUTATION: ${{ inputs.mutation || false }}
     steps:
       - name: Checkout without persistent credentials
@@ -229,6 +228,7 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/extras-avds"
           python3 -I tests/emulator/run.py e2e-build/libmodavd_extras.so
       - name: Archive receipts and emulator diagnostics
         if: always()
