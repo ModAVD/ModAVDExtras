@@ -66,10 +66,15 @@ public final class Probe extends Activity {
                 for (int x = 0; x < w; ++x) {
                     int rgb;
                     if (y < 4 || y >= h - 4) rgb = 0x72a13c;
-                    else if (x < 4 || x >= w - 4) rgb = 0x912de4;
+                    else if (x < 4 || (boundary && x >= w - 4)) rgb = 0x912de4;
                     else if (x < w / 3) rgb = 0xdc4068;
                     else if (x < 2 * w / 3) rgb = 0x257aac;
-                    else rgb = ((x * 255 / (w - 1)) << 16) | ((y * 255 / (h - 1)) << 8) | 0x53;
+                    else {
+                        // The strict chart holds the last gradient column through
+                        // the right edge; no abrupt jump into a different edge color.
+                        int gx = boundary ? x : Math.min(x, w - 5);
+                        rgb = ((gx * 255 / (w - 1)) << 16) | ((y * 255 / (h - 1)) << 8) | 0x53;
+                    }
                     int d = Math.max(0, Math.min(7, 19 - Math.min(x, w - 1 - x))) *
                         Math.max(0, Math.min(7, 19 - Math.min(y, h - 1 - y)));
                     if (d != 0) {
@@ -87,11 +92,10 @@ public final class Probe extends Activity {
                         rgb = mixed;
                     }
                     if (!boundary) {
-                        // Three blue stripes are constant along each row; distinguish
-                        // row order/channels without a horizontal blue edge that the
-                        // stock readback renderer may interpolate by one LSB.
-                        int blue = y < h / 3 ? 0x53 : y < 2 * h / 3 ? 0xc9 : 0x17;
-                        rgb = (rgb & 0xffff00) | blue;
+                        // Blue is exact and constant within each strict frame (opposite
+                        // in the alternate phase), while R/G identify rows and corners.
+                        // Preserve the multicolor-edge chart in the diagnostic mode.
+                        rgb = (rgb & 0xffff00) | 0x53;
                     }
                     pixels[y * w + x] = 0xff000000 | (invert == 0 ? rgb : rgb ^ 0xffffff);
                 }

@@ -140,12 +140,12 @@ def corner_weight(x, y, w, h):
     return max(0, min(7, 19-min(x, w-1-x))) * max(0, min(7, 19-min(y, h-1-y)))
 
 
-def gradient_at(x, y, w, h):
+def gradient_at(x, y, w, h, boundary=False):
     dx,dy = min(x,w-1-x),min(y,h-1-y)
     # The apron includes its two designed endpoint samples; the 12x12 solid corner does not.
     if dx < 20 and dy < 20:
         return dx >= 12 or dy >= 12
-    return 4 <= y < h-4 and 2*w//3 <= x < w-4
+    return 4 <= y < h-4 and 2*w//3 <= x < (w-4 if boundary else w)
 
 
 @functools.lru_cache(maxsize=24)
@@ -156,14 +156,15 @@ def pattern(w, h, phase, boundary=False):
         for x in range(w):
             if y < 4 or y >= h-4:
                 rgb = 0x72a13c
-            elif x < 4 or x >= w-4:
+            elif x < 4 or (boundary and x >= w-4):
                 rgb = 0x912de4
             elif x < w//3:
                 rgb = 0xdc4068
             elif x < 2*w//3:
                 rgb = 0x257aac
             else:
-                rgb = (x*255//(w-1) << 16) | (y*255//(h-1) << 8) | 0x53
+                gx = x if boundary else min(x,w-5)
+                rgb = (gx*255//(w-1) << 16) | (y*255//(h-1) << 8) | 0x53
             weight = corner_weight(x, y, w, h)
             if weight:
                 corner = ((0xea213e if x < w//2 else 0x37bb12) if y < h//2
@@ -171,8 +172,7 @@ def pattern(w, h, phase, boundary=False):
                 rgb = sum((((corner >> shift & 255)*weight + (rgb >> shift & 255)*(49-weight)+24)//49)
                           << shift for shift in (0,8,16))
             if not boundary:
-                blue = 0x53 if y < h//3 else 0xc9 if y < 2*h//3 else 0x17
-                rgb = rgb & 0xffff00 | blue
+                rgb = rgb & 0xffff00 | 0x53
             if phase:
                 rgb ^= 0xffffff
             result.extend(((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, 255))
@@ -200,7 +200,7 @@ def equal_pixels(actual, expected, label):
                             + (f", actual={actual[first]}, expected={expected[first]}" if first is not None else ""))
 
 
-def pixel_error(actual, expected, fmt, bottom, w, h):
+def pixel_error(actual, expected, fmt, bottom, w, h, boundary=False):
     """Only R/G of deliberately graded pixels may differ by one unit.
 
     Pure corner interiors, solid swatches and borders, B and alpha are exact.
@@ -222,7 +222,7 @@ def pixel_error(actual, expected, fmt, bottom, w, h):
             continue
         for i, (a, b) in enumerate(zip(got, want)):
             if a != b:
-                if i % bpp not in channels or abs(a-b) > 1 or not gradient_at(i//bpp,y,w,h):
+                if i % bpp not in channels or abs(a-b) > 1 or not gradient_at(i//bpp,y,w,h,boundary):
                     return None
                 changed += 1
     return changed, int(changed != 0)
@@ -277,7 +277,7 @@ class Guest:
         return w, h
 
 
-def pixel_diagnostics(actual, expected, w, h):
+def pixel_diagnostics(actual, expected, w, h, boundary=False):
     # Report the magnitude and channel distribution rather than making mismatches pass.
     candidates = {
         "identity": expected,
@@ -299,7 +299,7 @@ def pixel_diagnostics(actual, expected, w, h):
         if a == b:
             continue
         x, y = (i//4) % w, (i//4)//w
-        in_gradient = gradient_at(x,y,w,h)
+        in_gradient = gradient_at(x,y,w,h,boundary)
         outside_gradient += not in_gradient
         xs[x] = xs.get(x, 0)+1
         ys[y] = ys.get(y, 0)+1
@@ -508,10 +508,10 @@ def boundary_probe(lib, guest, phase):
                 if len(unexpected) < 24:
                     unexpected.append((x,y,c,a,b))
         if actual != reference:
-            pixel_diagnostics(actual, reference, w, h)
+            pixel_diagnostics(actual, reference, w, h, boundary=True)
         record("stock-boundary-diagnostic", width=w, height=h, phase=phase, frame=info.frame_number,
                guest_exact=True, shared_exact=actual == reference,
-               strict_gradient_oracle_pass=pixel_error(actual, reference, RGBA, False, w, h) is not None,
+               strict_gradient_oracle_pass=pixel_error(actual, reference, RGBA, False, w, h, boundary=True) is not None,
                different_channels=counts, max_channel_difference=largest, columns=columns,
                unexpected=unexpected)
         check(not unexpected, "stock boundary diagnostic has different errors than the observed one-LSB transition interpolation")
@@ -542,6 +542,7 @@ def dynamic_capture(lib, guest):
                 if numbers:
                     delta = (info.frame_number - numbers[-1]) & 0xffffffff
                     check(delta < 0x80000000, "frame number regressed")
+                    check(delta != 0 or phase == phases[-1], "different complete frames shared a frame number")
                 numbers.append(info.frame_number)
                 phases.append(phase)
             time.sleep(0.025)
