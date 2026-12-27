@@ -454,10 +454,13 @@ int mx_text_commit_command(char* buf, size_t cap, const char** text, int* newlin
     return n;
 }
 
+#ifdef MX_KEYBOARD_PACING_TEST_HOOK
+extern void mx_test_keyboard_pacing_observe(int ms);
+#endif
+
 static void sleep_ms(int ms)
 {
 #ifdef MX_KEYBOARD_PACING_TEST_HOOK
-    extern void mx_test_keyboard_pacing_observe(int ms);
     mx_test_keyboard_pacing_observe(ms);
 #endif
 #ifdef _WIN32
