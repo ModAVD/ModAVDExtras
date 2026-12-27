@@ -1,0 +1,21 @@
+{
+  "emulator": {
+    "url": "https://dl.google.com/android/repository/emulator-linux_x64-16970787.zip",
+    "catalog": "https://dl.google.com/android/repository/repository2-1.xml",
+    "package": "emulator",
+    "revision": "37.3.10",
+    "build_id": "16970787",
+    "root": "emulator",
+    "sha256": "",
+    "size": 0
+  },
+  "image": {
+    "url": "https://dl.google.com/android/repository/sys-img/google_apis/x86_64-35_r09.zip",
+    "catalog": "https://dl.google.com/android/repository/sys-img/google_apis/sys-img2-1.xml",
+    "package": "system-images;android-35;google_apis;x86_64",
+    "revision": "9",
+    "root": "x86_64",
+    "sha256": "",
+    "size": 0
+  }
+}

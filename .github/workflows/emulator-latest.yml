@@ -1,0 +1,45 @@
+name: Weekly / latest official Android Emulator
+
+on:
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  emulator-latest:
+    name: Linux / latest official Android Emulator E2E
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      SDK_LATEST: "true"
+      MUTATION: "false"
+    steps:
+      - name: Checkout without persistent credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build candidate shared library only
+        run: |
+          cmake -S . -B e2e-build -DCMAKE_BUILD_TYPE=Release
+          cmake --build e2e-build --target modavd_extras --parallel 2
+      - name: Prepare latest official SDK, KVM and our test app
+        run: bash tests/emulator/setup.sh
+      - name: Boot and exercise capture, input and restart
+        run: |
+          set -euo pipefail
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/extras-avds"
+          python3 -I tests/emulator/run.py e2e-build/libmodavd_extras.so
+      - name: Archive receipts and emulator diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: latest-official-emulator-e2e
+          path: |
+            ${{ runner.temp }}/extras-e2e/*.txt
+            ${{ runner.temp }}/extras-e2e/*.json
+            ${{ runner.temp }}/extras-e2e/*.log
+          if-no-files-found: warn
