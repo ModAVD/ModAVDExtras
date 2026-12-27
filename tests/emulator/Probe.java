@@ -124,11 +124,21 @@ public final class Probe extends Activity {
             }
         }
         @Override public boolean onTouchEvent(MotionEvent event) {
+            // Console touch coordinates are absolute display coordinates, not
+            // relative to this View (whose origin can change during immersive
+            // mode/rotation). Record both for diagnosing a viewport mismatch.
+            int[] location = new int[2];
+            getLocationOnScreen(location);
+            if (event.getPointerCount() > 0) {
+                record("V " + location[0] + " " + location[1] + " " +
+                    event.getX(0) + " " + event.getY(0) + " " +
+                    event.getRawX(0) + " " + event.getRawY(0));
+            }
             StringBuilder line = new StringBuilder("T ");
             line.append(event.getActionMasked()).append(' ').append(event.getActionIndex());
             for (int i = 0; i < event.getPointerCount(); ++i) {
                 line.append(' ').append(event.getPointerId(i)).append(':')
-                    .append(event.getX(i)).append(':').append(event.getY(i)).append(':')
+                    .append(event.getRawX(i)).append(':').append(event.getRawY(i)).append(':')
                     .append(event.getPressure(i));
             }
             record(line.toString());

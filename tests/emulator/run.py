@@ -193,12 +193,6 @@ def formatted(rgba, fmt, bottom, w, h):
     return bytes(dst)
 
 
-def equal_pixels(actual, expected, label):
-    if actual != expected:
-        first = next((i for i, (a, b) in enumerate(zip(actual, expected)) if a != b), None)
-        raise OracleFailure(f"{label}: mismatch byte {first}; lengths {len(actual)}/{len(expected)}"
-                            + (f", actual={actual[first]}, expected={expected[first]}" if first is not None else ""))
-
 
 def pixel_error(actual, expected, fmt, bottom, w, h, boundary=False):
     """Only R/G of deliberately graded pixels may differ by one unit.
@@ -231,18 +225,41 @@ def pixel_error(actual, expected, fmt, bottom, w, h, boundary=False):
 def assert_pixels(actual, expected, fmt, bottom, w, h, label):
     error = pixel_error(actual, expected, fmt, bottom, w, h)
     if error is None:
-        equal_pixels(actual, expected, label)
-    check(error is not None, label + ": pixel oracle rejected frame")
+        check(len(actual) == len(expected), f"{label}: lengths {len(actual)}/{len(expected)}")
+        bpp = 3 if fmt == BGR else 4
+        channels = (0, 1) if fmt == RGBA else (2, 1)
+        for i, (a, b) in enumerate(zip(actual, expected)):
+            if a == b:
+                continue
+            x, row, channel = i//bpp % w, i//bpp // w, i % bpp
+            y = h-1-row if bottom else row
+            graded = gradient_at(x,y,w,h)
+            if channel not in channels or abs(a-b) > 1 or not graded:
+                raise OracleFailure(f"{label}: rejected pixel ({x},{y}) channel={channel}; "
+                                    f"actual={a}, expected={b}, in_gradient={graded}")
+        raise OracleFailure(label + ": pixel oracle rejected frame")
     return error
 
 
 def get_guest_frame(w, h):
     # Android screencap.cpp writes width, height, pixel format and color space, then packed rows.
-    raw = adb("exec-out", "screencap")
+    # Use the ADB sync file-transfer protocol rather than streamed exec-out.
+    # A previous CI sample returned success but truncated a 640x960 raw frame.
+    # One capture, one pull, one exact length/content check; never retry a short file.
+    remote = "/data/local/tmp/extras-probe-frame.rgba"
+    local = OUT / "guest-frame.rgba"
+    local.unlink(missing_ok=True)
+    try:
+        adb("shell", "screencap", remote)
+        adb("pull", remote, str(local))
+        raw = local.read_bytes()
+    finally:
+        adb("shell", "rm", "-f", remote)
+        local.unlink(missing_ok=True)
     check(len(raw) >= 16, "guest screencap header too short")
     width, height, fmt, color = struct.unpack_from("<4I", raw)
     check((width, height) == (w, h) and fmt == 1 and len(raw) == 16 + w * h * 4,
-          f"guest screencap mismatch: {width}x{height}, fmt={fmt}, color={color}, bytes={len(raw)}")
+          f"guest screencap mismatch: {width}x{height}, fmt={fmt}, color={color}, bytes={len(raw)}, expected={16+w*h*4}")
     return raw[16:]
 
 
@@ -603,8 +620,11 @@ def input_check(lib, guest):
             for pointer, (x, y, p) in expected.items():
                 check(pointer in actual, f"missing pointer {pointer}")
                 ax, ay, ap = actual[pointer]
-                check(abs(ax-x) <= 2 and abs(ay-y) <= 2 and abs(ap-p) <= 0.03,
-                      f"pointer {pointer} actual={(ax, ay, ap)} expected={(x, y, p)}")
+                if not (abs(ax-x) <= 2 and abs(ay-y) <= 2 and abs(ap-p) <= 0.03):
+                    # Do not search for a different event or retry an input.
+                    # V contains view origin, local x/y, raw display x/y.
+                    log(f"viewport evidence (origin, local, raw): {guest.events('V')[-3:]}")
+                    raise OracleFailure(f"pointer {pointer} actual={(ax, ay, ap)} expected={(x, y, p)}")
 
         # A standalone tap and a one-finger swipe, before the ten-contact sequence.
         x0, y0 = w//4, h//4
@@ -674,6 +694,8 @@ def input_check(lib, guest):
         check(not any(int(e.split()[0]) == 0 and int(e.split()[2]) != 0
                       for e in guest.events("K")[key_cursor[0]:]), "unexpected extra typed characters")
         record("input", capabilities=caps, standalone_tap=True, standalone_swipe=True, contacts=10, moves=2,
+               coordinate_space="Android MotionEvent raw display coordinates",
+               viewport_origins=sorted({tuple(map(int, e.split()[:2])) for e in guest.events("V")}),
                all_released=True, ascii=phrase,
                key_down_and_up=True, unsupported_home_and_non_ascii=True, coordinate_tolerance_pixels=2,
                pressure_tolerance=0.03)
