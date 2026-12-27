@@ -219,7 +219,10 @@ MODAVD_API int modavd_key(modavd_handle h, int display, int android_keycode, int
  * - While a text field has the focus and ModAVD's host input method
  *   (org.modavd.ime, installed by ModAVD) is the current one, the text goes
  *   to the field as it is, in any language.
- * - Otherwise printable ASCII is typed on the emulator's keyboard (a US layout).
+ * - Otherwise printable ASCII is typed on the emulator's keyboard (a US layout),
+ *   paced one character at a time to reduce guest queue overflow. The console
+ *   can acknowledge acceptance without confirming delivery: MODAVD_OK does not
+ *   guarantee every character reached a stalled or overloaded guest.
  * MODAVD_E_UNSUPPORTED: text beyond ASCII and no such text field; nothing was typed. */
 MODAVD_API int modavd_input_text(modavd_handle h, const char* utf8);
 

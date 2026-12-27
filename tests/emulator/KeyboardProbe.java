@@ -36,7 +36,8 @@ public final class KeyboardProbe extends Activity {
     private static volatile long sink;
     private String token;
     private boolean loaded;
-    private int sample, anomalies, downs, ups;
+    private int sample, anomalies, downs, ups, expectedLength;
+    private boolean completionAnnounced;
     private long sampleWall, lastKey;
     private boolean receiverRegistered;
 
@@ -46,6 +47,8 @@ public final class KeyboardProbe extends Activity {
             String request = intent.getStringExtra("request");
             if ("reset".equals(intent.getStringExtra("operation"))) {
                 sample = intent.getIntExtra("sample", -1);
+                expectedLength = intent.getIntExtra("length", 0);
+                completionAnnounced = false;
                 received.setLength(0);
                 pressed.clear();
                 anomalies = downs = ups = 0;
@@ -141,6 +144,14 @@ public final class KeyboardProbe extends Activity {
             ++anomalies;
         }
         lastKey = SystemClock.elapsedRealtimeNanos();
+        // One timestampable completion marker, not a per-key log or an
+        // acknowledgement to the library. The final snapshot still checks
+        // every character, extra late events and key pairing.
+        if (!completionAnnounced && expectedLength > 0 &&
+                received.length() >= expectedLength && pressed.isEmpty()) {
+            completionAnnounced = true;
+            Log.i(TAG, token + " DONE " + sample);
+        }
         return true;
     }
 

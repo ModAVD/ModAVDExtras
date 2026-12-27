@@ -250,11 +250,52 @@ jobs:
             ${{ runner.temp }}/extras-e2e/*.log
           if-no-files-found: warn
 
+  keyboard-regression:
+    name: Linux / real keyboard text delivery
+    needs: [windows, privacy, zizmor, linux-instrumented, windows-instrumented]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      MUTATION: "false"
+    steps:
+      - name: Checkout without persistent credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the normal published library target
+        run: |
+          set -euo pipefail
+          cmake -S . -B keyboard-regression -DCMAKE_BUILD_TYPE=Release
+          cmake --build keyboard-regression --target modavd_extras --parallel 2
+      - name: Prepare pinned SDK, KVM and our test app
+        run: bash tests/emulator/setup.sh
+      - name: Require 20 exact 512-character calls and three 100-character calls per load condition
+        run: |
+          set -euo pipefail
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/extras-avds"
+          python3 -I tests/emulator/keyboard_measure.py keyboard-regression/libmodavd_extras.so \
+            --chunk 1 --gap 8 --mode require-exact --verify-100
+      - name: Archive exact text, load and timing receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: keyboard-regression
+          path: |
+            ${{ runner.temp }}/extras-e2e/pacing-*.json
+            ${{ runner.temp }}/extras-e2e/keyboard-guest.log
+            ${{ runner.temp }}/extras-e2e/keyboard-completion-stream.log
+            ${{ runner.temp }}/extras-e2e/keyboard-pacing-emulator.log
+            ${{ runner.temp }}/extras-e2e/receipt.txt
+            ${{ runner.temp }}/extras-e2e/emulator-version.txt
+            ${{ runner.temp }}/extras-e2e/sdk-pin-receipt.json
+          if-no-files-found: warn
+
   keyboard-pacing:
     name: Keyboard pacing / chunk ${{ matrix.chunk }}, gap ${{ matrix.gap }} ms
     # The matrix is opt-in and waits for the ordinary jobs, so at most eight
     # jobs run concurrently. Ordinary E2E failures remain independently red.
-    needs: [windows, posix, privacy, zizmor, linux-instrumented, windows-instrumented, emulator-e2e]
+    needs: [windows, posix, privacy, zizmor, linux-instrumented, windows-instrumented, emulator-e2e, keyboard-regression]
     if: ${{ always() && (inputs.keyboard_pacing == 'matrix' || inputs.keyboard_pacing == 'old-gap') && needs.privacy.result == 'success' && needs.zizmor.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -296,6 +337,7 @@ jobs:
           path: |
             ${{ runner.temp }}/extras-e2e/pacing-*.json
             ${{ runner.temp }}/extras-e2e/keyboard-guest.log
+            ${{ runner.temp }}/extras-e2e/keyboard-completion-stream.log
             ${{ runner.temp }}/extras-e2e/keyboard-pacing-emulator.log
             ${{ runner.temp }}/extras-e2e/receipt.txt
             ${{ runner.temp }}/extras-e2e/emulator-version.txt

@@ -10,15 +10,64 @@ import json
 import os
 from pathlib import Path
 import statistics
+import subprocess as sp
 import sys
+import threading
 import time
 
 # -I deliberately isolates the interpreter; import our checked-in harness.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from run import APP, OUT, OK, Emulator, Library, adb, check, log, poll
+from run import APP, OUT, OK, SERIAL, Emulator, Library, adb, check, log, poll
 
 ACTION = APP + ".KEYBOARD_MEASURE"
 RECEIPTS = []
+
+
+class CompletionLog:
+    """Host monotonic timestamp of a real guest completion marker.
+
+    The continuous logcat stream is already running before input starts.
+    No extra polling process/ADB command latency is added to the 100-character
+    latency assertion. The final guest snapshot remains the text oracle.
+    """
+    def __init__(self):
+        self.events = {}
+        self.lock = threading.Lock()
+        self.stderr = (OUT / "keyboard-completion-stream.log").open("wb")
+        self.proc = sp.Popen(["adb", "-s", SERIAL, "logcat", "-T", "1",
+                              "-s", "ExtrasKeyboard:I", "-v", "raw"],
+                             stdout=sp.PIPE, stderr=self.stderr, text=True,
+                             encoding="utf-8", bufsize=1)
+        self.thread = threading.Thread(target=self.read, daemon=True)
+        self.thread.start()
+
+    def read(self):
+        for line in self.proc.stdout:
+            at = time.monotonic()
+            fields = line.strip().split()
+            if len(fields) == 3 and fields[1] == "DONE":
+                key = (fields[0], fields[2])
+                with self.lock:
+                    self.events.setdefault(key, at)
+
+    def done(self, token, sample):
+        with self.lock:
+            return self.events.get((token, str(sample)))
+
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            self.proc.wait(timeout=10)
+        self.thread.join(timeout=10)
+        self.proc.stdout.close()
+        self.stderr.close()
+
+
+def load_status(row, loaded):
+    cpu = [ns/max(1,row["wall_ns"]) for ns in row["worker_cpu_ns"]]
+    valid = (row["processors"] == 2 and
+             (min(cpu) >= 0.25 and sum(cpu) >= 1.2 if loaded else sum(cpu) == 0))
+    return cpu, valid
 
 
 class KeyboardGuest:
@@ -30,20 +79,33 @@ class KeyboardGuest:
             "--es", "token", self.token, "--ez", "load", str(loaded).lower())
         poll(lambda: True if self.token + " READY" in self.lines() else None,
              20, "keyboard measurement Activity never focused")
-        # Warm the two independent CPU workers before the first measured send.
-        # This is not a gap between console text chunks.
+        # Verify the same predeclared two-worker utilization threshold before
+        # measurement begins, instead of assuming one second is enough for the
+        # freshly launched Activity and guest scheduling to settle.
+        # This neither sends text nor discards any measured sample.
         if loaded:
-            time.sleep(1)
+            consecutive = 0
+            for attempt in range(20):
+                self.receipt("reset", -1)
+                time.sleep(1)
+                row = self.receipt("snapshot", -1)
+                cpu, valid = load_status(row, True)
+                log(f"load warmup {attempt}: worker_cores={cpu}, valid={valid}")
+                consecutive = consecutive + 1 if valid else 0
+                if consecutive == 2:
+                    break
+            check(consecutive == 2, "two busy workers did not reach stable measured load")
 
     @staticmethod
     def lines():
         return adb("logcat", "-d", "-s", "ExtrasKeyboard:I", "-v", "raw").decode().splitlines()
 
-    def receipt(self, operation, sample):
+    def receipt(self, operation, sample, length=0):
         self.request_id += 1
         request = str(self.request_id)
         adb("shell", "am", "broadcast", "-a", ACTION, "-p", APP, "--es", "token", self.token,
-            "--es", "request", request, "--es", "operation", operation, "--ei", "sample", str(sample))
+            "--es", "request", request, "--es", "operation", operation, "--ei", "sample", str(sample),
+            "--ei", "length", str(length))
         prefix = f"{self.token} {request} "
 
         def read():
@@ -74,9 +136,9 @@ def differences(expected, actual):
             for kind, a, b, c, d in ops if kind != "equal"]
 
 
-def measure_one(lib, handle, guest, sample, length):
+def measure_one(lib, handle, guest, completion, sample, length):
     expected = payload(sample, length)
-    start_receipt = guest.receipt("reset", sample)
+    start_receipt = guest.receipt("reset", sample, length)
     check(start_receipt["text"] == "" and start_receipt["pressed"] == 0,
           "guest did not reset its receipt")
     start = time.monotonic()
@@ -99,13 +161,19 @@ def measure_one(lib, handle, guest, sample, length):
         row = guest.receipt("snapshot", sample)
         exact = row["text"] == expected and row["pressed"] == 0 and row["anomalies"] == 0
     actual = row["text"]
-    cpu = [ns/max(1,row["wall_ns"]) for ns in row["worker_cpu_ns"]]
-    load_valid = (row["processors"] == 2 and
-                  (min(cpu) >= 0.25 and sum(cpu) >= 1.2 if guest.loaded else sum(cpu) == 0))
+    cpu, load_valid = load_status(row, guest.loaded)
+    observed = completion.done(guest.token, sample)
+    if length == 100 and exact:
+        # Only wait for the already-emitted marker; its host-monotonic
+        # timestamp was recorded by the reader thread at arrival.
+        observed = poll(lambda: completion.done(guest.token, sample), 3,
+                        "missing continuous-logcat completion marker")
+    done_ms = round((observed-start)*1000,3) if observed is not None else None
     result = {
         "sample":sample, "length":length, "shifted":bool(sample%2), "loaded":guest.loaded, "rc":rc,
         "exact":exact and rc == OK, "text_exact":actual == expected, "actual_length":len(actual), "downs":row["downs"], "ups":row["ups"],
         "pressed":row["pressed"], "anomalies":row["anomalies"], "api_ms":round(api_ms,3),
+        "done_observed_ms":done_ms,
         "arrival_ms":round(arrival_ms,3), "guest_last_key_ms":round(row["last_key_ns"]/1e6,3),
         "worker_cores":[round(n,3) for n in cpu], "processors":row["processors"], "load_valid":load_valid,
     }
@@ -122,11 +190,13 @@ def summarize(rows, loaded, length):
     result = {
         "loaded":loaded, "length":length, "samples":len(rows), "exact_samples":len(exact),
         "loss_samples":sum(r["rc"] == OK and not r["text_exact"] for r in rows),
+        "valid_load_loss_samples":sum(r["rc"] == OK and r["load_valid"] and not r["text_exact"] for r in rows),
         "missing_characters":sum(max(0,length-r["actual_length"]) for r in rows),
         "api_ms_median":statistics.median(r["api_ms"] for r in rows),
         "api_ms_max":max(r["api_ms"] for r in rows),
         "arrival_ms_median":statistics.median(r["arrival_ms"] for r in rows),
         "arrival_ms_max":max(r["arrival_ms"] for r in rows),
+        "done_observed_ms_max":max((r["done_observed_ms"] for r in rows if r["done_observed_ms"] is not None), default=None),
         "valid_load_samples":sum(r["load_valid"] for r in rows),
         "min_worker_cores":min(sum(r["worker_cores"]) for r in rows),
     }
@@ -148,34 +218,44 @@ def main():
     log(f"PACING POINT chunk={args.chunk} gap_ms={args.gap} mode={args.mode}")
     emu = Emulator("extras-small", "keyboard-pacing")
     summaries = []
+    completion = None
     try:
         emu.boot()
+        completion = CompletionLog()
         for loaded in ((True,) if args.mode == "old-gap" else (False, True)):
             guest = KeyboardGuest(loaded)
             handle = lib.open()
             try:
-                rows = [measure_one(lib, handle, guest, sample, 512) for sample in range(20)]
+                rows = [measure_one(lib, handle, guest, completion, sample, 512) for sample in range(20)]
                 summaries.append(summarize(rows, loaded, 512))
                 if args.verify_100:
-                    short = [measure_one(lib, handle, guest, sample+20, 100) for sample in range(3)]
+                    short = [measure_one(lib, handle, guest, completion, sample+20, 100) for sample in range(3)]
                     summaries.append(summarize(short, loaded, 100))
             finally:
                 lib.close_(handle)
         (OUT / "keyboard-guest.log").write_bytes(adb("logcat", "-d", "-s", "ExtrasKeyboard:I", "-v", "raw"))
+        completion.close()
+        completion = None
         emu.stop()
     finally:
+        if completion is not None:
+            completion.close()
         emu.cleanup()
     summary = {"chunk":args.chunk, "gap_ms":args.gap, "mode":args.mode, "groups":summaries}
     (OUT / "pacing-summary.json").write_text(json.dumps(summary, indent=2)+"\n")
     check(all(group["samples"] == group["valid_load_samples"] for group in summaries),
           "measurement did not establish the requested idle or two-CPU loaded condition")
     if args.mode == "old-gap":
-        check(summaries[0]["loss_samples"] > 0, "old-gap negative control did not reproduce the loss")
+        check(summaries[0]["valid_load_loss_samples"] > 0, "old-gap negative control did not reproduce loss at measured load")
         raise SystemExit("EXPECTED NEGATIVE: old 4 ms pacing returned OK with wrong guest text under load")
     if args.mode == "require-exact":
         check(all(g["samples"] == g["exact_samples"] for g in summaries), "keyboard pacing lost or corrupted text")
-        check(all(g["arrival_ms_max"] <= 1000 for g in summaries if g["length"] == 100),
-              "100-character receipt exceeded one second")
+        # The old polling-arrival metric includes the cost of a new ADB
+        # request. Use both actual API wall time and the independent streaming
+        # receipt of the final guest key-up (a conservative host-time bound).
+        check(all(0 <= r["done_observed_ms"] <= 1000 and r["api_ms"] <= 1000
+                  for r in RECEIPTS if r["length"] == 100),
+              "100-character API or guest key-up exceeded one second")
     else:
         log("MEASUREMENT COMPLETE (not an assertion that text was delivered); see exact/loss receipts")
 

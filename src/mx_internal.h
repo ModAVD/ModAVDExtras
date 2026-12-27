@@ -140,8 +140,8 @@ int mx_touch_command(char* buf, size_t cap, int action, int contact, int ax, int
 #define MX_KEYBOARD_CHUNK MX_MEASURE_KEYBOARD_CHUNK
 #define MX_KEYBOARD_GAP_MS MX_MEASURE_KEYBOARD_GAP_MS
 #else
-#define MX_KEYBOARD_CHUNK 4  /* characters per "event text" */
-#define MX_KEYBOARD_GAP_MS 4 /* pause after each chunk for the guest keyboard */
+#define MX_KEYBOARD_CHUNK 1  /* characters per "event text"; measured under two guest CPU workers */
+#define MX_KEYBOARD_GAP_MS 8 /* 2x the smallest loss-free measured gap, not a delivery ACK */
 #endif
 #define MX_COMMIT_CHUNK 480  /* bytes of text per "ime commit" */
 
