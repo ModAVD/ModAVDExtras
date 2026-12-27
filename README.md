@@ -106,6 +106,8 @@ ctest --test-dir build --output-on-failure
 
 在 ModAVD 实例上量截图延迟由维护者在本机做，结果写在 PR 里。
 
+PR CI 在 Linux ASan/UBSan、Linux TSan 和 MSVC ASan 下运行全套测试。Linux ARM64 将向量转换（包括尾段和未对齐缓冲区）与独立逐像素参考逐字节比较。检查器只用于单独的 CI 构建目录。
+
 ## 独立发版
 
 有写权限的人在组织仓库 `main` 的已合入提交上推新的 `vX.Y.Z` 标签就发版，不需要单独的改号 PR。发版前确认用户可见改动都带有 `changelog.d/` 中英说明。有新增（`feat`）或移除（`remove`）升第二位；只有修复（`fix`）或变更（`change`）升第三位；第一位只在维护者决定时升。

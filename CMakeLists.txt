@@ -93,3 +93,7 @@ if(WIN32)
   target_link_libraries(test_shim PRIVATE mx_core)
   add_test(NAME test_shim COMMAND test_shim $<TARGET_FILE:external_renderer_ipc> ${CMAKE_CURRENT_BINARY_DIR})
 endif()
+
+add_executable(test_reference tests/test_reference.c)
+target_link_libraries(test_reference PRIVATE mx_core)
+add_test(NAME pixel_reference COMMAND test_reference)

@@ -467,12 +467,19 @@ int mx_copy_frame(const mx_shm* shm, uint32_t format, uint32_t flags, int simd, 
     if (!bpp || !info || info->size < sizeof(modavd_frame_info)) {
         return MODAVD_E_INVALID;
     }
+    if (shm->size < MX_HEADER_SIZE) {
+        return MODAVD_E_RESIZED;
+    }
     const volatile mx_video_info* vi = (const volatile mx_video_info*)shm->view;
     /* An emulator that writes the sequence number says so in fps; one that
      * does not keeps the old check below (an odd number means nothing there). */
     int seqlock = (vi->fps & MX_FPS_SEQLOCK) != 0;
     uint32_t w = vi->width;
     uint32_t h = vi->height;
+    if (h > INT32_MAX || w > (uint32_t)INT32_MAX / (uint32_t)bpp ||
+        (h && w > (shm->size - MX_HEADER_SIZE) / 4u / h)) {
+        return MODAVD_E_RESIZED;
+    }
     info->width = (int32_t)w;
     info->height = (int32_t)h;
     info->stride = (int32_t)(w * (uint32_t)bpp);
@@ -484,9 +491,6 @@ int mx_copy_frame(const mx_shm* shm, uint32_t format, uint32_t flags, int simd, 
      * can wrap to zero, and a published static frame need not advance. */
     if (w == 0 || h == 0 || (info->timestamp_us == 0 && !(flags & MX_CAPTURE_UNPUBLISHED))) {
         return MODAVD_E_NOT_READY;
-    }
-    if (MX_HEADER_SIZE + (uint64_t)w * h * 4 > shm->size) {
-        return MODAVD_E_RESIZED;
     }
     if (!buf || buf_size == 0) {
         return MODAVD_OK;

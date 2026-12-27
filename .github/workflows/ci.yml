@@ -44,7 +44,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04, macos-15, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -133,3 +133,57 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: '"$RUNNER_TEMP/zizmor/bin/zizmor" --format=github --no-progress .'
+
+  linux-instrumented:
+    name: Linux / ${{ matrix.label }}
+    needs: privacy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: ASan + UBSan
+            sanitizers: address,undefined
+          - label: TSan
+            sanitizers: thread
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run normal workloads with instrumentation
+        shell: bash
+        env:
+          CHECKS: ${{ matrix.sanitizers }}
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+          TSAN_OPTIONS: halt_on_error=1
+        run: |
+          set -euo pipefail
+          cmake -S . -B checked -DCMAKE_C_COMPILER=clang -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            "-DCMAKE_C_FLAGS=-fsanitize=$CHECKS -fno-sanitize-recover=all -fno-omit-frame-pointer"
+          cmake --build checked --parallel 2
+          ctest --test-dir checked --no-tests=error --output-on-failure --timeout 150
+
+  windows-instrumented:
+    name: Windows / MSVC ASan
+    needs: privacy
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run normal workloads with MSVC address instrumentation
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $runtime = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Tools\MSVC\*\bin\Hostx64\x64\clang_rt.asan_dynamic-x86_64.dll' | Select-Object -First 1
+          if (-not $runtime) { throw 'MSVC ASan runtime missing' }
+          $env:PATH = (Split-Path $runtime) + ';' + $env:PATH
+          cmake -S . -B checked -A x64 '-DCMAKE_C_FLAGS=/fsanitize=address' '-DCMAKE_EXE_LINKER_FLAGS=/INCREMENTAL:NO' '-DCMAKE_SHARED_LINKER_FLAGS=/INCREMENTAL:NO'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build checked --config Release --parallel 2
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ctest --test-dir checked -C Release --no-tests=error --output-on-failure --timeout 150
+          exit $LASTEXITCODE
