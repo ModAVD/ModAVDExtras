@@ -225,10 +225,32 @@ class Guest:
         return w, h
 
 
+def pixel_diagnostics(actual, expected, w, h):
+    # Report the magnitude and channel distribution rather than making mismatches pass.
+    candidates = {
+        "identity": expected,
+        "vertical": formatted(expected, RGBA, True, w, h),
+        "red-blue swap": formatted(expected, BGRA, False, w, h),
+        "vertical + red-blue": formatted(expected, BGRA, True, w, h),
+    }
+    for name, reference in candidates.items():
+        stats = []
+        for c in range(4):
+            changes = [abs(a-b) for a,b in zip(actual[c::4], reference[c::4])]
+            stats.append({"different": sum(d != 0 for d in changes),
+                          "max": max(changes), "mean": sum(changes)/len(changes)})
+        log(f"pixel diagnostic {name}: {stats}")
+    for x, y in ((0,0), (w-1,0), (0,h-1), (w-1,h-1), (w//6,h//2),
+                 (w//2,h//2), (5*w//6,h//2)):
+        i = 4*(y*w+x)
+        log(f"pixel ({x},{y}) actual={list(actual[i:i+4])} expected={list(expected[i:i+4])}")
+
+
 def wait_frame(lib, handle, w, h, valid):
     # This is synchronization with the freshly switched guest display, not a retry of an assertion.
     # After the first matching frame, all successful captures are asserted immediately.
     counts = [0, 0]
+    last = [None]
     def ready():
         result = lib.capture(handle, RGBA, 0, w, h, transient=True)
         if result is None:
@@ -237,8 +259,17 @@ def wait_frame(lib, handle, w, h, valid):
             return result
         else:
             counts[1] += 1
+            last[0] = result
         return None
-    result = poll(ready, 20, "shared capture never reached the fresh known pattern")
+    try:
+        result = poll(ready, 20, "shared capture never reached the fresh known pattern")
+    except OracleFailure:
+        log(f"frame synchronization failed: NOT_READY={counts[0]}, mismatched={counts[1]}")
+        if last[0] is not None:
+            info, pixels = last[0]
+            log(f"latest mismatched shared frame number={info.frame_number} timestamp={info.timestamp_us}")
+            pixel_diagnostics(pixels, valid[0], w, h)
+        raise
     log(f"frame synchronization: NOT_READY={counts[0]}, previous-pattern/other={counts[1]}")
     return result
 
