@@ -136,30 +136,40 @@ class Library:
         return info, buf.raw
 
 
+def corner_weight(x, y, w, h):
+    return max(0, min(7, 19-min(x, w-1-x))) * max(0, min(7, 19-min(y, h-1-y)))
+
+
+def gradient_at(x, y, w, h):
+    dx,dy = min(x,w-1-x),min(y,h-1-y)
+    # The apron includes its two designed endpoint samples; the 12x12 solid corner does not.
+    if dx < 20 and dy < 20:
+        return dx >= 12 or dy >= 12
+    return 4 <= y < h-4 and 2*w//3 <= x < w-4
+
+
 @functools.lru_cache(maxsize=24)
 def pattern(w, h, phase):
-    # Independent host oracle for the guest's opaque bitmap. RGBA, then rearranged by channel below.
+    # Independent host oracle for the guest's opaque bitmap.
     result = bytearray()
     for y in range(h):
         for x in range(w):
-            if y < 12 and x < 12:
-                rgb = 0xea213e
-            elif y < 12 and x >= w - 12:
-                rgb = 0x37bb12
-            elif y >= h - 12 and x < 12:
-                rgb = 0x2813e1
-            elif y >= h - 12 and x >= w - 12:
-                rgb = 0xc48119
-            elif y < 4 or y >= h - 4:
+            if y < 4 or y >= h-4:
                 rgb = 0x72a13c
-            elif x < 4 or x >= w - 4:
+            elif x < 4 or x >= w-4:
                 rgb = 0x912de4
-            elif x < w // 3:
+            elif x < w//3:
                 rgb = 0xdc4068
-            elif x < 2 * w // 3:
+            elif x < 2*w//3:
                 rgb = 0x257aac
             else:
-                rgb = (x * 255 // (w - 1) << 16) | (y * 255 // (h - 1) << 8) | 0x53
+                rgb = (x*255//(w-1) << 16) | (y*255//(h-1) << 8) | 0x53
+            weight = corner_weight(x, y, w, h)
+            if weight:
+                corner = ((0xea213e if x < w//2 else 0x37bb12) if y < h//2
+                          else (0x2813e1 if x < w//2 else 0xc48119))
+                rgb = sum((((corner >> shift & 255)*weight + (rgb >> shift & 255)*(49-weight)+24)//49)
+                          << shift for shift in (0,8,16))
             if phase:
                 rgb ^= 0xffffff
             result.extend(((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, 255))
@@ -188,11 +198,10 @@ def equal_pixels(actual, expected, label):
 
 
 def pixel_error(actual, expected, fmt, bottom, w, h):
-    """Return (changed RGB channels, maximum error), or None for any forbidden difference.
+    """Only R/G of deliberately graded pixels may differ by one unit.
 
-    Guest screencap is exact. Stock shared readback on software GPU differs by
-    one unit in gradient R/G channels; solid colors, B and alpha stay exact.
-    Check every pixel and allow that one unit ONLY inside the gradient.
+    Pure corner interiors, solid swatches and borders, B and alpha are exact.
+    Guest raw screencap is independently required to match the bitmap exactly.
     """
     if len(actual) != len(expected):
         return None
@@ -201,26 +210,19 @@ def pixel_error(actual, expected, fmt, bottom, w, h):
     bpp = 3 if fmt == BGR else 4
     row_size = w*bpp
     channels = (0, 1) if fmt == RGBA else (2, 1)
-    changed = maximum = 0
+    changed = 0
     for row in range(h):
         y = h-1-row if bottom else row
         offset = row*row_size
         got, want = actual[offset:offset+row_size], expected[offset:offset+row_size]
         if got == want:
             continue
-        if y < 4 or y >= h-4:
-            return None
-        left = (2*w//3)*bpp
-        right = (w-(12 if y < 12 or y >= h-12 else 4))*bpp
-        if got[:left] != want[:left] or got[right:] != want[right:]:
-            return None
-        for i, (a, b) in enumerate(zip(got[left:right], want[left:right])):
+        for i, (a, b) in enumerate(zip(got, want)):
             if a != b:
-                if i % bpp not in channels or abs(a-b) > 1:
+                if i % bpp not in channels or abs(a-b) > 1 or not gradient_at(i//bpp,y,w,h):
                     return None
                 changed += 1
-                maximum = 1
-    return changed, maximum
+    return changed, int(changed != 0)
 
 
 def assert_pixels(actual, expected, fmt, bottom, w, h, label):
@@ -244,6 +246,7 @@ def get_guest_frame(w, h):
 class Guest:
     def __init__(self):
         self.token = 0
+        self.rotation = 0
 
     def events(self, kind):
         data = adb("logcat", "-d", "-s", "ExtrasProbe:I", "-v", "raw").decode(errors="strict")
@@ -259,13 +262,14 @@ class Guest:
         def ready():
             lines = self.events("READY")
             if lines:
-                w, h = map(int, lines[-1].split())
+                w, h, rotation = map(int, lines[-1].split())
                 if (w > h) == landscape and w > 24 and h > 24:
+                    self.rotation = rotation
                     return w, h
             return None
 
         w, h = poll(ready, 30, "test activity did not draw expected orientation")
-        log(f"guest ready token={self.token} geometry={w}x{h} phase={phase} moving={moving}")
+        log(f"guest ready token={self.token} geometry={w}x{h} rotation={self.rotation} phase={phase} moving={moving}")
         return w, h
 
 
@@ -291,7 +295,7 @@ def pixel_diagnostics(actual, expected, w, h):
         if a == b:
             continue
         x, y = (i//4) % w, (i//4)//w
-        in_gradient = (4 <= y < h-4 and 2*w//3 <= x < (w-(12 if y < 12 or y >= h-12 else 4)))
+        in_gradient = gradient_at(x,y,w,h)
         outside_gradient += not in_gradient
         xs[x] = xs.get(x, 0)+1
         ys[y] = ys.get(y, 0)+1
@@ -309,23 +313,24 @@ def sync_markers(actual, expected, w, h):
     # Readiness is distinct from pixel acceptance: the app has appeared and
     # all four marker interiors identify its phase. Every pixel is checked
     # immediately afterwards, not just these anchors.
-    for x, y in ((6, 6), (w-7, 6), (6, h-7), (w-7, h-7),
-                 (w//6, h//2), (w//2, h//2)):
+    for x, y in ((6, 6), (w-7, 6), (6, h-7), (w-7, h-7)):
         i = 4*(y*w+x)
         if actual[i:i+4] != expected[i:i+4]:
             return False
     return True
 
 
-def capture_layout(lib, handle, w, h):
+def capture_layout(lib, handle, w=None, h=None):
     def ready():
         info = FrameInfo(C.sizeof(FrameInfo))
         rc = lib.capture_(handle, 0, RGBA, 0, None, 0, C.byref(info))
         if rc == NOT_READY:
             return None
         check(rc == OK, f"capture layout returned {rc}")
-        check((info.width, info.height, info.stride, info.format) == (w, h, w*4, RGBA),
-              f"capture layout {info.width}x{info.height} stride={info.stride}")
+        check(info.width > 0 and info.height > 0 and info.stride == info.width*4 and info.format == RGBA,
+              f"invalid capture layout {info.width}x{info.height} stride={info.stride}")
+        if w is not None:
+            check((info.width,info.height) == (w,h), f"capture layout {info.width}x{info.height} expected {w}x{h}")
         check(info.timestamp_us > 0, "capture layout timestamp absent")
         return info
     return poll(ready, 20, "shared capture layout unavailable")
@@ -368,6 +373,29 @@ def wait_frame(lib, handle, w, h, valid):
     return result
 
 
+def to_natural(logical, w, h, rotation):
+    """Surface.ROTATION_90/270 from Android's logical display to natural framebuffer."""
+    check(rotation in (1, 3), f"unexpected landscape rotation {rotation}")
+    out = bytearray()
+    for py in range(w):
+        for px in range(h):
+            lx, ly = (py, h-1-px) if rotation == 1 else (w-1-py, px)
+            i = 4*(ly*w+lx)
+            out.extend(logical[i:i+4])
+    return bytes(out)
+
+
+def from_natural(physical, w, h, rotation):
+    check(rotation in (1, 3), f"unexpected landscape rotation {rotation}")
+    out = bytearray()
+    for ly in range(h):
+        for lx in range(w):
+            px, py = (h-1-ly, lx) if rotation == 1 else (ly, w-1-lx)
+            i = 4*(py*h+px)
+            out.extend(physical[i:i+4])
+    return bytes(out)
+
+
 def static_capture(lib, guest, phase=0, landscape=False, geometry=None):
     w, h = geometry or guest.show(phase=phase, landscape=landscape)
     rgba = pattern(w, h, phase)
@@ -376,38 +404,56 @@ def static_capture(lib, guest, phase=0, landscape=False, geometry=None):
     poll(lambda: True if get_guest_frame(w, h) == rgba else None, 15, "guest bitmap differs from intended pattern")
     handle = lib.open()
     try:
-        _, shared = wait_frame(lib, handle, w, h, (rgba,))
+        layout = capture_layout(lib, handle)
+        fw, fh = layout.width, layout.height
+        rotation = 0
+        if (fw, fh) == (w,h):
+            physical_ref = rgba
+        elif landscape and (fw,fh) == (h,w) and guest.rotation in (1,3):
+            # Stock -share-vid can retain the natural framebuffer dimensions
+            # even after Android rotates its logical display.
+            rotation = guest.rotation
+            physical_ref = to_natural(rgba, w, h, rotation)
+        else:
+            raise OracleFailure(f"unexpected shared geometry {fw}x{fh} for guest {w}x{h} rotation={guest.rotation}")
+        _, shared = wait_frame(lib, handle, fw, fh, (physical_ref,))
+        normalized = from_natural(shared,w,h,rotation) if rotation else shared
         frames = []
         pixel_errors = []
         conversion_errors = []
-        source_error = pixel_error(shared, rgba, RGBA, False, w, h)
+        source_error = pixel_error(normalized, rgba, RGBA, False, w, h)
         if source_error is None:
-            pixel_diagnostics(shared, rgba, w, h)
+            pixel_diagnostics(normalized, rgba, w, h)
         for fmt in (BGRA, BGR, RGBA):
             for flag in (0, BOTTOM_UP):
                 probe = FrameInfo(C.sizeof(FrameInfo))
                 rc = lib.capture_(handle, 0, fmt, flag, None, 0, C.byref(probe))
                 bpp = 3 if fmt == BGR else 4
-                check(rc == OK and (probe.width, probe.height, probe.stride, probe.format) == (w, h, w*bpp, fmt),
+                check(rc == OK and (probe.width, probe.height, probe.stride, probe.format) == (fw, fh, fw*bpp, fmt),
                       f"size probe failed rc={rc}")
-                info, actual = lib.capture(handle, fmt, flag, w, h)
-                expected = formatted(rgba, fmt, bool(flag), w, h)
+                info, actual = lib.capture(handle, fmt, flag, fw, fh)
+                expected = formatted(physical_ref, fmt, bool(flag), fw, fh)
                 # Exact same shared producer bytes must be rearranged, irrespective
                 # of the renderer's own quantization. Compare the app oracle separately.
-                converted = formatted(shared, fmt, bool(flag), w, h)
+                converted = formatted(shared, fmt, bool(flag), fw, fh)
                 if actual != converted:
                     conversion_errors.append(f"{fmt}/{flag}")
-                pixel_errors.append(pixel_error(actual, expected, fmt, bool(flag), w, h))
+                # For a natural-orientation buffer the independent logical
+                # reference was checked through its fixed inverse rotation.
+                # All returned formats must still be exact conversions of it.
+                pixel_errors.append((source_error if actual == converted else None) if rotation
+                                    else pixel_error(actual, expected, fmt, bool(flag), fw, fh))
                 frames.append(info.frame_number)
         record("static-six-formats", width=w, height=h, phase=phase, landscape=landscape,
                comparisons=6, pixels_each=w*h, gradient_channel_errors=pixel_errors, frames=frames,
+               shared_geometry=[fw,fh], logical_to_natural_rotation=rotation, android_rotation=guest.rotation,
                exact_conversion_failures=conversion_errors, shared_reference_error=source_error)
         check(not conversion_errors, f"shared bytes conversion mismatch: {conversion_errors}")
         check(source_error is not None and all(e is not None for e in pixel_errors),
               "shared readback differed from guest pattern beyond strictly bounded gradient error")
         if MUTATE and not REDS:
             mutation_check("pixels", lambda: assert_pixels(
-                lib.capture(handle, RGBA, BOTTOM_UP, w, h)[1], rgba, RGBA, False, w, h, "wrong row orientation"))
+                lib.capture(handle, RGBA, BOTTOM_UP, fw, fh)[1], physical_ref, RGBA, False, fw, fh, "wrong row orientation"))
     finally:
         lib.close_(handle)
     return w, h
@@ -583,6 +629,10 @@ def input_check(lib, guest):
 class Emulator:
     def __init__(self, avd, name):
         self.path = OUT / (name + "-emulator.log")
+        # The hosted runner can reset the KVM device ACL when an emulator
+        # exits. Re-grant only this CI runner UID and verify before each boot.
+        command("sudo", "setfacl", "-m", f"u:{os.getuid()}:rw", "/dev/kvm")
+        log(command("emulator", "-accel-check").decode().strip())
         self.output = self.path.open("wb")
         self.proc = sp.Popen(["emulator", "@" + avd, "-port", str(PORT), "-no-window",
                              "-no-snapshot", "-no-boot-anim", "-no-audio", "-gpu", "swiftshader_indirect",

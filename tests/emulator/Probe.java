@@ -63,15 +63,27 @@ public final class Probe extends Activity {
             for (int y = 0; y < h; ++y) {
                 for (int x = 0; x < w; ++x) {
                     int rgb;
-                    if (y < 12 && x < 12) rgb = 0xea213e;
-                    else if (y < 12 && x >= w - 12) rgb = 0x37bb12;
-                    else if (y >= h - 12 && x < 12) rgb = 0x2813e1;
-                    else if (y >= h - 12 && x >= w - 12) rgb = 0xc48119;
-                    else if (y < 4 || y >= h - 4) rgb = 0x72a13c;
+                    if (y < 4 || y >= h - 4) rgb = 0x72a13c;
                     else if (x < 4 || x >= w - 4) rgb = 0x912de4;
                     else if (x < w / 3) rgb = 0xdc4068;
                     else if (x < 2 * w / 3) rgb = 0x257aac;
                     else rgb = ((x * 255 / (w - 1)) << 16) | ((y * 255 / (h - 1)) << 8) | 0x53;
+                    int d = Math.max(0, Math.min(7, 19 - Math.min(x, w - 1 - x))) *
+                        Math.max(0, Math.min(7, 19 - Math.min(y, h - 1 - y)));
+                    if (d != 0) {
+                        int corner;
+                        if (y < h / 2) corner = x < w / 2 ? 0xea213e : 0x37bb12;
+                        else corner = x < w / 2 ? 0x2813e1 : 0xc48119;
+                        // Eight-pixel apron around a solid corner. Endpoints share
+                        // the adjacent solid color, so readback does not interpolate
+                        // a sharp color jump directly into the corner's interior.
+                        int mixed = 0;
+                        for (int shift : new int[] {0, 8, 16}) {
+                            int c = ((corner >> shift) & 255) * d + ((rgb >> shift) & 255) * (49 - d);
+                            mixed |= ((c + 24) / 49) << shift;
+                        }
+                        rgb = mixed;
+                    }
                     pixels[y * w + x] = 0xff000000 | (invert == 0 ? rgb : rgb ^ 0xffffff);
                 }
             }
@@ -90,7 +102,7 @@ public final class Probe extends Activity {
             if (pictures == null) return;
             canvas.drawBitmap(pictures[phase], 0, 0, null);
             if (!announced) {
-                record("READY " + getWidth() + " " + getHeight());
+                record("READY " + getWidth() + " " + getHeight() + " " + getWindowManager().getDefaultDisplay().getRotation());
                 announced = true;
             }
             if (moving) {
