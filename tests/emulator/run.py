@@ -1,0 +1,547 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Run only on the ephemeral GitHub-hosted Linux runner. Public API via ctypes."""
+import ctypes as C
+import functools
+import json
+import os
+from pathlib import Path
+import signal
+import struct
+import subprocess as sp
+import sys
+import time
+
+PORT = 5560
+SERIAL = f"emulator-{PORT}"
+APP = "org.modavd.extrasprobe"
+OUT = Path(os.environ["RUNNER_TEMP"]) / "extras-e2e"
+MUTATE = os.environ.get("MUTATION", "false") == "true"
+OK, INVALID, NOT_FOUND, NOT_READY, RESIZED, BUFFER, IO, UNSUPPORTED, NO_REPLY = range(0, -9, -1)
+BGRA, BGR, RGBA = 1, 2, 3
+BOTTOM_UP = 1
+SAMPLES = []
+REDS = []
+
+
+class OracleFailure(AssertionError):
+    pass
+
+
+def check(condition, message):
+    if not condition:
+        raise OracleFailure(message)
+
+
+def command(*args, **kwargs):
+    return sp.run(args, check=True, stdout=sp.PIPE, stderr=sp.PIPE, timeout=60, **kwargs).stdout
+
+
+def adb(*args):
+    return command("adb", "-s", SERIAL, *args)
+
+
+def log(message):
+    print(message, flush=True)
+    with (OUT / "receipt.txt").open("a") as out:
+        print(message, file=out)
+
+
+def record(label, **details):
+    row = dict(scenario=label, **details)
+    SAMPLES.append(row)
+    log(json.dumps(row, sort_keys=True))
+    (OUT / "receipt.json").write_text(json.dumps(SAMPLES, indent=2) + "\n")
+
+
+def poll(fn, seconds, message):
+    until = time.monotonic() + seconds
+    while time.monotonic() < until:
+        result = fn()
+        if result is not None:
+            return result
+        time.sleep(0.08)
+    raise OracleFailure(message)
+
+
+def mutation_check(label, fn):
+    try:
+        fn()
+    except OracleFailure as exc:
+        log(f"MUTANT KILLED {label}: {exc}")
+        REDS.append(label)
+        return
+    raise OracleFailure(f"mutation survived: {label}")
+
+
+class OpenParams(C.Structure):
+    _fields_ = [("size", C.c_uint32), ("adb_address", C.c_char_p),
+                ("console_port", C.c_int), ("client_name", C.c_char_p),
+                ("flags", C.c_uint32), ("timeout_ms", C.c_int)]
+
+
+class FrameInfo(C.Structure):
+    _fields_ = [("size", C.c_uint32), ("width", C.c_int32), ("height", C.c_int32),
+                ("stride", C.c_int32), ("format", C.c_uint32),
+                ("frame_number", C.c_uint32), ("timestamp_us", C.c_uint64)]
+
+
+class Library:
+    def __init__(self, path):
+        self.lib = C.CDLL(str(path))
+        methods = {
+            "open": (C.c_int, C.POINTER(OpenParams), C.POINTER(C.c_void_p)),
+            "close": (None, C.c_void_p),
+            "capture": (C.c_int, C.c_void_p, C.c_int, C.c_uint32, C.c_uint32,
+                        C.c_void_p, C.c_size_t, C.POINTER(FrameInfo)),
+            "capabilities": (C.c_uint32, C.c_void_p),
+            "console_port": (C.c_int, C.c_void_p),
+            "touch_down": (C.c_int, C.c_void_p, C.c_int, C.c_int, C.c_int, C.c_int, C.c_int),
+            "touch_move": (C.c_int, C.c_void_p, C.c_int, C.c_int, C.c_int, C.c_int, C.c_int),
+            "touch_up": (C.c_int, C.c_void_p, C.c_int, C.c_int),
+            "touch_release_all": (C.c_int, C.c_void_p),
+            "key": (C.c_int, C.c_void_p, C.c_int, C.c_int, C.c_int),
+            "input_text": (C.c_int, C.c_void_p, C.c_char_p),
+        }
+        for name, (result, *args) in methods.items():
+            fn = getattr(self.lib, "modavd_" + name)
+            fn.restype = result
+            fn.argtypes = args
+            setattr(self, name + "_", fn)
+
+    def try_open(self):
+        opts = OpenParams(C.sizeof(OpenParams), SERIAL.encode(), 0, b"extras CI", 0, 4000)
+        h = C.c_void_p()
+        rc = self.open_(C.byref(opts), C.byref(h))
+        check((rc == OK) == bool(h.value), f"open returned {rc}, handle valid={bool(h.value)}")
+        return rc, h
+
+    def open(self):
+        rc, h = self.try_open()
+        check(rc == OK, f"modavd_open returned {rc}")
+        check(self.console_port_(h) == PORT, "wrong console port")
+        return h
+
+    def capture(self, h, fmt, flags, w, height, transient=False):
+        bpp = 3 if fmt == BGR else 4
+        size = w * height * bpp
+        info = FrameInfo(C.sizeof(FrameInfo))
+        buf = C.create_string_buffer(size)
+        rc = self.capture_(h, 0, fmt, flags, buf, size, C.byref(info))
+        if transient and rc == NOT_READY:
+            return None
+        check(rc == OK, f"capture returned {rc} ({w}x{height}, format={fmt}, flags={flags})")
+        check((info.width, info.height, info.stride, info.format) == (w, height, w * bpp, fmt),
+              f"unexpected frame layout: {info.width}x{info.height} stride={info.stride}, fmt={info.format}")
+        check(info.timestamp_us > 0, "frame timestamp absent")
+        return info, buf.raw
+
+
+@functools.lru_cache(maxsize=24)
+def pattern(w, h, phase):
+    # Independent host oracle for the guest's opaque bitmap. RGBA, then rearranged by channel below.
+    result = bytearray()
+    for y in range(h):
+        for x in range(w):
+            if y < 12 and x < 12:
+                rgb = 0xea213e
+            elif y < 12 and x >= w - 12:
+                rgb = 0x37bb12
+            elif y >= h - 12 and x < 12:
+                rgb = 0x2813e1
+            elif y >= h - 12 and x >= w - 12:
+                rgb = 0xc48119
+            elif y < 4 or y >= h - 4:
+                rgb = 0x72a13c
+            elif x < 4 or x >= w - 4:
+                rgb = 0x912de4
+            elif x < w // 3:
+                rgb = 0xdc4068
+            elif x < 2 * w // 3:
+                rgb = 0x257aac
+            else:
+                rgb = (x * 255 // (w - 1) << 16) | (y * 255 // (h - 1) << 8) | 0x53
+            if phase:
+                rgb ^= 0xffffff
+            result.extend(((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, 255))
+    return bytes(result)
+
+
+def formatted(rgba, fmt, bottom, w, h):
+    if bottom:
+        row = w * 4
+        rgba = b"".join(rgba[y * row:(y + 1) * row] for y in range(h - 1, -1, -1))
+    if fmt == RGBA:
+        return rgba
+    n = 3 if fmt == BGR else 4
+    dst = bytearray(len(rgba) // 4 * n)
+    dst[0::n], dst[1::n], dst[2::n] = rgba[2::4], rgba[1::4], rgba[0::4]
+    if n == 4:
+        dst[3::4] = rgba[3::4]
+    return bytes(dst)
+
+
+def equal_pixels(actual, expected, label):
+    if actual != expected:
+        first = next((i for i, (a, b) in enumerate(zip(actual, expected)) if a != b), None)
+        raise OracleFailure(f"{label}: mismatch byte {first}; lengths {len(actual)}/{len(expected)}"
+                            + (f", actual={actual[first]}, expected={expected[first]}" if first is not None else ""))
+
+
+def get_guest_frame(w, h):
+    # Android screencap.cpp writes width, height, pixel format and color space, then packed rows.
+    raw = adb("exec-out", "screencap")
+    check(len(raw) >= 16, "guest screencap header too short")
+    width, height, fmt, color = struct.unpack_from("<4I", raw)
+    check((width, height) == (w, h) and fmt == 1 and len(raw) == 16 + w * h * 4,
+          f"guest screencap mismatch: {width}x{height}, fmt={fmt}, color={color}, bytes={len(raw)}")
+    return raw[16:]
+
+
+class Guest:
+    def __init__(self):
+        self.token = 0
+
+    def events(self, kind):
+        data = adb("logcat", "-d", "-s", "ExtrasProbe:I", "-v", "raw").decode(errors="strict")
+        prefix = f"{self.token} {kind} "
+        return [line[len(prefix):] for line in data.splitlines() if line.startswith(prefix)]
+
+    def show(self, phase=0, moving=False, landscape=False):
+        self.token += 1
+        adb("shell", "am", "start", "-S", "-W", "-n", APP + "/.Probe",
+            "--es", "token", str(self.token), "--ei", "phase", str(phase),
+            "--ez", "moving", str(moving).lower(), "--ez", "landscape", str(landscape).lower())
+
+        def ready():
+            lines = self.events("READY")
+            if lines:
+                w, h = map(int, lines[-1].split())
+                if (w > h) == landscape and w > 24 and h > 24:
+                    return w, h
+            return None
+
+        w, h = poll(ready, 30, "test activity did not draw expected orientation")
+        log(f"guest ready token={self.token} geometry={w}x{h} phase={phase} moving={moving}")
+        return w, h
+
+
+def wait_frame(lib, handle, w, h, valid):
+    # This is synchronization with the freshly switched guest display, not a retry of an assertion.
+    # After the first matching frame, all successful captures are asserted immediately.
+    counts = [0, 0]
+    def ready():
+        result = lib.capture(handle, RGBA, 0, w, h, transient=True)
+        if result is None:
+            counts[0] += 1
+        elif result[1] in valid:
+            return result
+        else:
+            counts[1] += 1
+        return None
+    result = poll(ready, 20, "shared capture never reached the fresh known pattern")
+    log(f"frame synchronization: NOT_READY={counts[0]}, previous-pattern/other={counts[1]}")
+    return result
+
+
+def static_capture(lib, guest, phase=0, landscape=False):
+    w, h = guest.show(phase=phase, landscape=landscape)
+    rgba = pattern(w, h, phase)
+    # Independent guest API validates the app actually displayed the intended pixels.
+    # Wait for the first freshly drawn frame, then compare exactly; no guessed color tolerance.
+    poll(lambda: True if get_guest_frame(w, h) == rgba else None, 15, "guest bitmap differs from intended pattern")
+    handle = lib.open()
+    try:
+        wait_frame(lib, handle, w, h, (rgba,))
+        frames = []
+        for fmt in (BGRA, BGR, RGBA):
+            for flag in (0, BOTTOM_UP):
+                probe = FrameInfo(C.sizeof(FrameInfo))
+                rc = lib.capture_(handle, 0, fmt, flag, None, 0, C.byref(probe))
+                bpp = 3 if fmt == BGR else 4
+                check(rc == OK and (probe.width, probe.height, probe.stride, probe.format) == (w, h, w*bpp, fmt),
+                      f"size probe failed rc={rc}")
+                info, actual = lib.capture(handle, fmt, flag, w, h)
+                expected = formatted(rgba, fmt, bool(flag), w, h)
+                equal_pixels(actual, expected, f"{fmt}/{flag}")
+                frames.append(info.frame_number)
+        record("static-six-formats", width=w, height=h, phase=phase, landscape=landscape,
+               comparisons=6, pixels_each=w*h, rgb_and_alpha_error=0, frames=frames)
+        if MUTATE and not REDS:
+            mutation_check("pixels", lambda: equal_pixels(
+                lib.capture(handle, RGBA, BOTTOM_UP, w, h)[1], rgba, "wrong row orientation"))
+    finally:
+        lib.close_(handle)
+    return w, h
+
+
+def dynamic_capture(lib, guest):
+    w, h = guest.show(moving=True)
+    patterns = [pattern(w, h, n) for n in (0, 1)]
+    handle = lib.open()
+    numbers, phases, not_ready = [], [], 0
+    try:
+        wait_frame(lib, handle, w, h, patterns)
+        until = time.monotonic() + 8
+        while time.monotonic() < until:
+            result = lib.capture(handle, RGBA, 0, w, h, transient=True)
+            if result is None:
+                not_ready += 1
+            else:
+                info, pixels = result
+                check(pixels in patterns, "dynamic successful capture is not either whole known frame (tear or corruption)")
+                if numbers:
+                    delta = (info.frame_number - numbers[-1]) & 0xffffffff
+                    check(delta < 0x80000000, "frame number regressed")
+                numbers.append(info.frame_number)
+                phases.append(patterns.index(pixels))
+            time.sleep(0.025)
+        check(len(set(numbers)) >= 8 and len(phases) >= 40, "not enough successful distinct frames")
+        changes = sum(a != b for a, b in zip(phases, phases[1:]))
+        check(changes >= 6, "not enough actual pattern changes")
+        record("moving-whole-frames", successful=len(phases), distinct_numbers=len(set(numbers)),
+               pattern_changes=changes, not_ready=not_ready, torn=0)
+    finally:
+        lib.close_(handle)
+
+
+def parse_touch(line):
+    action, index, *parts = line.split()
+    points = {}
+    order = []
+    for part in parts:
+        i, x, y, p = part.split(":")
+        i = int(i)
+        check(i not in points, "duplicate Android pointer ID")
+        points[i] = (float(x), float(y), float(p))
+        order.append(i)
+    return int(action), order[int(index)] if order else None, points
+
+
+def next_event(guest, kind, cursor, predicate, label):
+    # Input events are asynchronous; wait only until the expected event TYPE arrives.
+    # The value checks follow immediately and do not search past incorrect values.
+    def find():
+        entries = guest.events(kind)
+        check(len(entries) >= cursor[0], "guest event log truncated")
+        for i in range(cursor[0], len(entries)):
+            event = parse_touch(entries[i]) if kind == "T" else tuple(map(int, entries[i].split()))
+            if predicate(event):
+                cursor[0] = i + 1
+                return event
+        return None
+    return poll(find, 5, "guest never received " + label)
+
+
+def input_check(lib, guest):
+    w, h = guest.show()
+    handle = lib.open()
+    touch_cursor, key_cursor = [0], [0]
+    slots = {}
+    positions = {}
+    try:
+        wait_frame(lib, handle, w, h, (pattern(w, h, 0),))
+        caps = lib.capabilities_(handle)
+        check(caps == 1 | 2 | 8, f"stock emulator capabilities={caps:#x}, expected screen/touch/text without event key")
+        check(lib.key_(handle, 0, 3, 1) == UNSUPPORTED, "stock HOME must be unsupported")
+        check(lib.input_text_(handle, "你好".encode()) == UNSUPPORTED, "stock non-ASCII text must be unsupported")
+        time.sleep(0.3)
+        check(not guest.events("K"), "unsupported input produced guest keys")
+
+        def coordinates(actual, expected):
+            for pointer, (x, y, p) in expected.items():
+                check(pointer in actual, f"missing pointer {pointer}")
+                ax, ay, ap = actual[pointer]
+                check(abs(ax-x) <= 2 and abs(ay-y) <= 2 and abs(ap-p) <= 0.03,
+                      f"pointer {pointer} actual={(ax, ay, ap)} expected={(x, y, p)}")
+
+        # A standalone tap and a one-finger swipe, before the ten-contact sequence.
+        x0, y0 = w//4, h//4
+        for swipe in (False, True):
+            check(lib.touch_down_(handle, 0, 0, x0, y0, 0) == OK, "tap/swipe down failed")
+            down = next_event(guest, "T", touch_cursor, lambda e: e[0] in (0, 1, 3, 5, 6), "tap/swipe down")
+            check(down[0] == 0 and len(down[2]) == 1, "tap/swipe did not begin with one down")
+            pointer = down[1]
+            coordinates(down[2], {pointer: (x0, y0, 1.0)})
+            if swipe:
+                x1, y1 = x0+45, y0+75
+                check(lib.touch_move_(handle, 0, 0, x1, y1, 512) == OK, "swipe move failed")
+                move = next_event(guest, "T", touch_cursor, lambda e: e[0] in (0, 1, 2, 3, 5, 6), "swipe move")
+                check(move[0] == 2 and len(move[2]) == 1, "wrong swipe event")
+                coordinates(move[2], {pointer: (x1, y1, 0.5)})
+            check(lib.touch_up_(handle, 0, 0) == OK, "tap/swipe up failed")
+            up = next_event(guest, "T", touch_cursor, lambda e: e[0] in (0, 1, 3, 5, 6), "tap/swipe up")
+            check(up[0] == 1 and up[1] == pointer and len(up[2]) == 1, "wrong tap/swipe release")
+
+        # Every contact has separate positions; Android assigns IDs independent of console slots.
+        for slot in range(10):
+            x = w * (slot % 5 + 1) // 7
+            y = h * (slot // 5 + 1) // 4
+            pressure = 512 if slot % 2 == 0 else 0
+            check(lib.touch_down_(handle, 0, slot, x, y, pressure) == OK, f"down slot {slot} failed")
+            expected_action = 0 if slot == 0 else 5
+            event = next_event(guest, "T", touch_cursor, lambda e: e[0] in (0, 1, 3, 5, 6), "pointer down")
+            action, pointer, actual = event
+            check(action == expected_action and pointer not in positions and len(actual) == slot + 1,
+                  f"down order/count/ID wrong: {event}")
+            slots[slot] = pointer
+            positions[pointer] = (x, y, 0.5 if pressure else 1.0)
+            coordinates(actual, positions)
+        for slot in (0, 9):
+            old = positions[slots[slot]]
+            x, y = int(old[0]) + 17, int(old[1]) + 23
+            check(lib.touch_move_(handle, 0, slot, x, y, 768) == OK, "move failed")
+            event = next_event(guest, "T", touch_cursor, lambda e: e[0] in (0, 1, 2, 3, 5, 6), "pointer move")
+            positions[slots[slot]] = (x, y, 0.75)
+            check(event[0] == 2 and len(event[2]) == 10, "move lost contacts")
+            coordinates(event[2], positions)
+        # One explicit up, then library's release-all must lift the remaining slots in order.
+        check(lib.touch_up_(handle, 0, 4) == OK, "explicit up failed")
+        event = next_event(guest, "T", touch_cursor, lambda e: e[0] in (1, 3, 5, 6), "explicit up")
+        check(event[0] == 6 and event[1] == slots[4] and len(event[2]) == 10, "explicit up wrong contact")
+        del positions[slots[4]]
+        check(lib.touch_release_all_(handle) == OK, "release-all failed")
+        for slot in (0, 1, 2, 3, 5, 6, 7, 8, 9):
+            event = next_event(guest, "T", touch_cursor, lambda e: e[0] in (1, 3, 5, 6), "release-all up")
+            check(event[0] == (1 if len(positions) == 1 else 6) and event[1] == slots[slot]
+                  and len(event[2]) == len(positions), f"release-all order/count wrong: {event}")
+            del positions[slots[slot]]
+        check(not positions, "contacts still down")
+        # No host-input-method substitution: use the stock keyboard fallback.
+        check(lib.key_(handle, 0, 29, 1) == OK and lib.key_(handle, 0, 29, 0) == OK, "letter key fallback failed")
+        down = next_event(guest, "K", key_cursor, lambda e: e[0] == 0, "letter down")
+        up = next_event(guest, "K", key_cursor, lambda e: e[0] == 1, "letter up")
+        check(down == (0, 29, 97) and up[:2] == (1, 29), f"letter events wrong: {down}, {up}")
+        phrase = "bZ 42x"
+        check(lib.input_text_(handle, phrase.encode()) == OK, "ASCII fallback failed")
+        typed = []
+        while len(typed) < len(phrase):
+            action, code, char = next_event(guest, "K", key_cursor, lambda e: e[0] == 0 and e[2] != 0, "ASCII character")
+            typed.append(chr(char))
+        check("".join(typed) == phrase, f"typed content wrong: {typed}")
+        time.sleep(0.3)
+        check(not any(int(e.split()[0]) == 0 and int(e.split()[2]) != 0
+                      for e in guest.events("K")[key_cursor[0]:]), "unexpected extra typed characters")
+        record("input", capabilities=caps, standalone_tap=True, standalone_swipe=True, contacts=10, moves=2,
+               all_released=True, ascii=phrase,
+               key_down_and_up=True, unsupported_home_and_non_ascii=True, coordinate_tolerance_pixels=2,
+               pressure_tolerance=0.03)
+        if MUTATE:
+            x, y = w//3, h//3
+            check(lib.touch_down_(handle, 0, 0, x+50, y, 512) == OK, "mutant touch failed to send")
+            event = next_event(guest, "T", touch_cursor, lambda e: e[0] == 0, "mutant touch")
+            mutation_check("input", lambda: coordinates(event[2], {event[1]: (x, y, 0.5)}))
+            check(lib.touch_release_all_(handle) == OK, "mutant contact cleanup failed")
+    finally:
+        lib.close_(handle)
+
+
+class Emulator:
+    def __init__(self, avd, name):
+        self.path = OUT / (name + "-emulator.log")
+        self.output = self.path.open("wb")
+        self.proc = sp.Popen(["emulator", "@" + avd, "-port", str(PORT), "-no-window",
+                             "-no-snapshot", "-no-boot-anim", "-no-audio", "-gpu", "swiftshader_indirect",
+                             "-accel", "on", "-cores", "2", "-memory", "2048", "-share-vid"],
+                            stdout=self.output, stderr=sp.STDOUT, start_new_session=True)
+        self.name = name
+
+    def boot(self):
+        log("BOOT START " + self.name)
+        def booted():
+            if self.proc.poll() is not None:
+                raise RuntimeError(f"BOOT FAILURE: emulator exited {self.proc.returncode}")
+            try:
+                return True if adb("shell", "getprop", "sys.boot_completed").strip() == b"1" else None
+            except sp.CalledProcessError:
+                return None
+        poll(booted, 420, "BOOT FAILURE: Android boot timeout")
+        adb("shell", "settings", "put", "secure", "immersive_mode_confirmations", "confirmed")
+        adb("shell", "wm", "dismiss-keyguard")
+        adb("shell", "input", "keyevent", "82")
+        adb("install", "-r", str(OUT / "probe.apk"))
+        log("BOOT COMPLETE " + self.name)
+
+    def stop(self, killed=False):
+        if self.proc.poll() is not None:
+            raise RuntimeError("emulator died before requested shutdown")
+        if killed:
+            os.killpg(self.proc.pid, signal.SIGKILL)
+        else:
+            adb("emu", "kill")
+        self.proc.wait(timeout=45)
+        self.output.close()
+        if killed:
+            check(self.proc.returncode == -signal.SIGKILL, f"unexpected hard-kill exit {self.proc.returncode}")
+        else:
+            check(self.proc.returncode == 0, f"unexpected normal exit {self.proc.returncode}")
+        # Confirm console listener has actually gone away in the lifecycle test via the public open API.
+        log(f"STOP COMPLETE {self.name} killed={killed} rc={self.proc.returncode}")
+
+    def cleanup(self):
+        if self.proc.poll() is None:
+            try:
+                adb("emu", "kill")
+                self.proc.wait(timeout=30)
+            except (sp.SubprocessError, OSError):
+                os.killpg(self.proc.pid, signal.SIGKILL)
+                self.proc.wait(timeout=20)
+        self.output.close()
+
+
+def after_exit(lib, killed):
+    rc, handle = lib.try_open()
+    if handle:
+        lib.close_(handle)
+    def assert_disconnected(result):
+        check(result == NOT_FOUND, f"open after exit returned {result}, expected NOT_FOUND")
+    assert_disconnected(rc)
+    record("exit", hard_kill=killed, open_result=rc)
+    if MUTATE and not killed:
+        mutation_check("lifecycle", lambda: assert_disconnected(OK if rc == NOT_FOUND else rc))
+
+
+def main():
+    check(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_OS") == "Linux",
+          "this E2E is for GitHub-hosted Linux CI only")
+    lib = Library(Path(sys.argv[1]).resolve())
+    guest = Guest()
+    emu = None
+    try:
+        emu = Emulator("extras-small", "portrait")
+        emu.boot()
+        w, h = static_capture(lib, guest)
+        dynamic_capture(lib, guest)
+        lw, lh = static_capture(lib, guest, phase=1, landscape=True)
+        check((lw, lh) == (h, w), "landscape did not swap dimensions")
+        input_check(lib, guest)
+        emu.stop()
+        after_exit(lib, False)
+        emu = Emulator("extras-large", "resized")
+        emu.boot()
+        rw, rh = static_capture(lib, guest, phase=1)
+        check(rw > w and rh > h, "physical resolution did not increase")
+        record("reopened-after-resize", before=[w, h], after=[rw, rh])
+        emu.stop(killed=True)
+        after_exit(lib, True)
+        emu = Emulator("extras-large", "restarted")
+        emu.boot()
+        check(static_capture(lib, guest, phase=0) == (rw, rh), "restart size changed")
+        record("reopened-after-hard-kill", size=[rw, rh], new_pattern=True)
+        emu.stop()
+        if MUTATE:
+            check(set(REDS) == {"pixels", "input", "lifecycle"}, f"missing mutant receipts: {REDS}")
+            raise SystemExit("Deliberately failing CI after all three wrong-result mutations were detected")
+        check(len(SAMPLES) >= 8, "missing scenario receipts")
+        log("ALL E2E CHECKS PASSED (stock emulator, legacy frame counter)")
+    finally:
+        if emu:
+            if emu.proc.poll() is None:
+                try:
+                    (OUT / "guest-last.log").write_bytes(adb("logcat", "-d", "-s", "ExtrasProbe:I", "-v", "raw"))
+                except sp.SubprocessError as exc:
+                    log(f"diagnostic log unavailable: {exc}")
+            emu.cleanup()
+
+
+if __name__ == "__main__":
+    main()

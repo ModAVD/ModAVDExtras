@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+package org.modavd.extrasprobe;
+
+import android.app.Activity;
+import android.content.pm.ActivityInfo;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.os.Bundle;
+import android.util.Log;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.WindowManager;
+
+/** Only the deterministic test activity, no network or permissions. */
+public final class Probe extends Activity {
+    private static final String TAG = "ExtrasProbe";
+    private String token;
+    private void record(String message) {
+        Log.i(TAG, token + " " + message);
+    }
+    private void immersive() {
+        getWindow().getDecorView().setSystemUiVisibility(
+            View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION |
+            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_LAYOUT_STABLE |
+            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+    }
+    @Override public void onCreate(Bundle state) {
+        super.onCreate(state);
+        token = getIntent().getStringExtra("token");
+        boolean moving = getIntent().getBooleanExtra("moving", false);
+        int phase = getIntent().getIntExtra("phase", 0);
+        setRequestedOrientation(getIntent().getBooleanExtra("landscape", false)
+            ? ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        immersive();
+        setContentView(new Pattern(moving, phase));
+    }
+    @Override public void onWindowFocusChanged(boolean focus) {
+        super.onWindowFocusChanged(focus);
+        if (focus) immersive();
+    }
+    @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        record("K " + event.getAction() + " " + event.getKeyCode() + " " + event.getUnicodeChar());
+        return true;
+    }
+
+    private final class Pattern extends View {
+        private final boolean moving;
+        private int phase;
+        private Bitmap[] pictures;
+        private boolean announced;
+        Pattern(boolean moving, int phase) {
+            super(Probe.this);
+            this.moving = moving;
+            this.phase = phase;
+            setFocusableInTouchMode(true);
+            requestFocus();
+        }
+        // Every pixel is defined in screen coordinates. No text, fonts, antialiasing or density scaling.
+        private Bitmap picture(int w, int h, int invert) {
+            int[] pixels = new int[w * h];
+            for (int y = 0; y < h; ++y) {
+                for (int x = 0; x < w; ++x) {
+                    int rgb;
+                    if (y < 12 && x < 12) rgb = 0xea213e;
+                    else if (y < 12 && x >= w - 12) rgb = 0x37bb12;
+                    else if (y >= h - 12 && x < 12) rgb = 0x2813e1;
+                    else if (y >= h - 12 && x >= w - 12) rgb = 0xc48119;
+                    else if (y < 4 || y >= h - 4) rgb = 0x72a13c;
+                    else if (x < 4 || x >= w - 4) rgb = 0x912de4;
+                    else if (x < w / 3) rgb = 0xdc4068;
+                    else if (x < 2 * w / 3) rgb = 0x257aac;
+                    else rgb = ((x * 255 / (w - 1)) << 16) | ((y * 255 / (h - 1)) << 8) | 0x53;
+                    pixels[y * w + x] = 0xff000000 | (invert == 0 ? rgb : rgb ^ 0xffffff);
+                }
+            }
+            Bitmap image = Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888);
+            image.setDensity(Bitmap.DENSITY_NONE);
+            return image;
+        }
+        @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            if (pictures != null) {
+                for (Bitmap image : pictures) image.recycle();
+            }
+            pictures = w > 24 && h > 24 ? new Bitmap[] {picture(w, h, 0), picture(w, h, 1)} : null;
+            announced = false;
+        }
+        @Override protected void onDraw(Canvas canvas) {
+            if (pictures == null) return;
+            canvas.drawBitmap(pictures[phase], 0, 0, null);
+            if (!announced) {
+                record("READY " + getWidth() + " " + getHeight());
+                announced = true;
+            }
+            if (moving) {
+                phase ^= 1;
+                postInvalidateDelayed(150);
+            }
+        }
+        @Override public boolean onTouchEvent(MotionEvent event) {
+            StringBuilder line = new StringBuilder("T ");
+            line.append(event.getActionMasked()).append(' ').append(event.getActionIndex());
+            for (int i = 0; i < event.getPointerCount(); ++i) {
+                line.append(' ').append(event.getPointerId(i)).append(':')
+                    .append(event.getX(i)).append(':').append(event.getY(i)).append(':')
+                    .append(event.getPressure(i));
+            }
+            record(line.toString());
+            return true;
+        }
+    }
+}
