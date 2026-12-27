@@ -610,6 +610,36 @@ def check_frame_number(previous, current, previous_phase, current_phase):
     check(delta != 0 or current_phase == previous_phase, "different complete frames shared a frame number")
 
 
+def dynamic_failure(info, pixels, patterns, w, h):
+    # The strict chart's blue byte is constant within a phase and opposite
+    # between phases. Keep the actual failing ABI output, plus phase votes
+    # and detailed differences; do not retry it or infer a cause from red CI.
+    blues = (patterns[0][2], patterns[1][2])
+    votes = [0, 0, 0]
+    transitions = []
+    previous = None
+    for y in range(h):
+        # Blue is byte 2, not byte 0 (R).
+        row = pixels[4*w*y+2:4*w*(y+1):4]
+        counts = [row.count(blues[0]), row.count(blues[1])]
+        counts.append(len(row)-sum(counts))
+        for i, count in enumerate(counts):
+            votes[i] += count
+        category = tuple(bool(n) for n in counts)
+        if category != previous:
+            transitions.append([y, counts])
+            previous = category
+    (OUT / "dynamic-failure.rgba").write_bytes(pixels)
+    record("dynamic-value-failure", frame=info.frame_number, timestamp=info.timestamp_us,
+           width=w, height=h, blue_phase_values=blues, votes=votes, row_transitions=transitions[:40],
+           mixed_blue_phases=votes[0] > 0 and votes[1] > 0)
+    # Print the closest complete phase's differences, including positions and
+    # magnitudes. Other-phase blue values are enough to identify a mixed
+    # phase, while single-phase errors need the location/count evidence.
+    closest = 0 if votes[0] >= votes[1] else 1
+    pixel_diagnostics(pixels, patterns[closest], w, h)
+
+
 def dynamic_capture(lib, guest):
     w, h = guest.show(moving=True)
     patterns = [pattern(w, h, n) for n in (0, 1)]
@@ -617,7 +647,21 @@ def dynamic_capture(lib, guest):
     numbers, phases, not_ready = [], [], 0
     errors = []
     try:
-        wait_frame(lib, handle, w, h, patterns)
+        initial, initial_pixels = wait_frame(lib, handle, w, h, patterns)
+        try:
+            phase, _ = identify_phase(initial_pixels, patterns, w, h)
+        except OracleFailure:
+            dynamic_failure(initial, initial_pixels, patterns, w, h)
+            raise
+        if MUTATE:
+            # Exercise the same predicates independently of later live frame
+            # acceptance, so an ordinary failure cannot suppress evidence
+            # about these deliberately incorrect values.
+            split = (h//2)*w*4
+            torn = patterns[0][:split] + patterns[1][split:]
+            mutation_check("torn-frame", lambda: identify_phase(torn, patterns, w, h))
+            mutation_check("frame-number", lambda: check_frame_number(
+                initial.frame_number, (initial.frame_number-1) & 0xffffffff, phase, phase))
         until = time.monotonic() + 8
         while time.monotonic() < until:
             result = lib.capture(handle, RGBA, 0, w, h, transient=True)
@@ -625,7 +669,11 @@ def dynamic_capture(lib, guest):
                 not_ready += 1
             else:
                 info, pixels = result
-                phase, error = identify_phase(pixels, patterns, w, h)
+                try:
+                    phase, error = identify_phase(pixels, patterns, w, h)
+                except OracleFailure:
+                    dynamic_failure(info, pixels, patterns, w, h)
+                    raise
                 errors.append(error)
                 if numbers:
                     check_frame_number(numbers[-1], info.frame_number, phases[-1], phase)
@@ -638,12 +686,6 @@ def dynamic_capture(lib, guest):
         record("moving-whole-frames", successful=len(phases), distinct_numbers=len(set(numbers)),
                pattern_changes=changes, not_ready=not_ready, torn=0,
                max_gradient_error=max(e[1] for e in errors), max_changed_channels=max(e[0] for e in errors))
-        if MUTATE:
-            split = (h//2)*w*4
-            torn = patterns[0][:split] + patterns[1][split:]
-            mutation_check("torn-frame", lambda: identify_phase(torn, patterns, w, h))
-            mutation_check("frame-number", lambda: check_frame_number(
-                numbers[-1], (numbers[-1]-1) & 0xffffffff, phases[-1], phases[-1]))
     finally:
         lib.close_(handle)
 
