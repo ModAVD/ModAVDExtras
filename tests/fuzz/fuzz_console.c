@@ -153,6 +153,8 @@ static void check_log(int level, const char* msg, void* user)
     (void)level;
     (void)user;
     REQUIRE(!strstr(msg, TOKEN) && !strstr(msg, TYPED));
+    REQUIRE(!strstr(msg, "event text ~") && !strstr(msg, "event text Q") &&
+            !strstr(msg, "event text a") && !strstr(msg, "event text b") && !strstr(msg, "event text c"));
 }
 
 static mx_video_info g_frame = { 1280, 720, 60, 7, 1 };
@@ -188,7 +190,8 @@ static void known_sessions(void)
         { HELLO IME_ON "OK\r\n", 2, MODAVD_OK },
         { HELLO IME_ON "KO: refused\r\n", 2, MODAVD_E_IO },
         { HELLO IME_ON "OK\r\n", 3, MODAVD_OK },
-        { HELLO IME_OFF "OK\r\n" S "OK\r\n", 2, MODAVD_OK },
+        /* Six typed characters, one independently acknowledged command each. */
+        { HELLO IME_OFF "OK\r\n" S "OK\r\n" S "OK\r\n" S "OK\r\n" S "OK\r\n" S "OK\r\n", 2, MODAVD_OK },
         { HELLO IME_OFF, 3, MODAVD_E_UNSUPPORTED },
         /* what comes after the status line is not part of the answer */
         { HELLO "connected=1\r\nOK\r\nactive=1\r\n" S, 3, MODAVD_E_UNSUPPORTED },

@@ -742,6 +742,7 @@ static void test_refused_text_is_not_logged(void)
     if (!h) {
         return;
     }
+    CHECK(modavd_capabilities(h) & MODAVD_CAP_TEXT); /* establish auth and probe before counting send commands */
     g_log[0] = '\0';
     modavd_set_log(log_sink, NULL);
     g_con.refuse = 1;
