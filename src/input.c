@@ -200,8 +200,8 @@ static int touch(modavd_handle h, int display, int action, int contact, int x, i
     int rc = MODAVD_OK;
     int w = 0, hgt = 0;
 
-    /* Before the input lock: on Windows this waits for shm_lock, whose holder
-     * may be in the caller's log callback, which may use this handle. */
+    /* Before the input lock, so that the two locks are never nested. x and y
+     * belong to the frame the caller saw, so an earlier size is not wrong. */
     if (action != MX_TOUCH_UP) {
         display_size(h, &w, &hgt);
     }

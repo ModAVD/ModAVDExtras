@@ -128,7 +128,9 @@ static ssize_t fake_send(int s, const void* buf, size_t n, int flags)
     const char* line = (const char*)buf;
     REQUIRE(n >= 2 && line[n - 2] == '\r' && line[n - 1] == '\n');
     REQUIRE(!memchr(line, '\r', n - 2) && !memchr(line, '\n', n - 2));
-    next_answer();
+    if (n != 6 || memcmp(line, "quit", 4) != 0) { /* nobody waits for an answer to that */
+        next_answer();
+    }
     return (ssize_t)n;
 }
 
@@ -197,6 +199,8 @@ static void known_sessions(void)
         { "KO: go away\r\n", 4, MODAVD_E_IO },
         { "", 4, MODAVD_E_NO_REPLY },
         { HELLO, 4, MODAVD_E_NO_REPLY },
+        /* the session breaks and the second one answers */
+        { HELLO S HELLO "OK\r\n", 4, MODAVD_OK },
     };
     for (size_t i = 0; i < sizeof(kSessions) / sizeof(kSessions[0]); ++i) {
         for (unsigned step = 0; step < 5; ++step) {

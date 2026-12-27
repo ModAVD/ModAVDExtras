@@ -748,12 +748,14 @@ static void test_touch_while_unmapping(void)
     CHECK(t != NULL);
     if (t) {
         CHECK_EQ(WaitForSingleObject(t, 300), WAIT_TIMEOUT);
-        /* The waiting touch must not hold the input lock: whoever holds
-         * shm_lock may be in a log callback that uses the handle. */
+        /* The waiting touch must not hold the input lock. */
         HANDLE other = CreateThread(NULL, 0, ask_capabilities, h, 0, NULL);
         CHECK(other != NULL);
         if (other) {
-            CHECK_EQ(WaitForSingleObject(other, 10000), WAIT_OBJECT_0);
+            if (WaitForSingleObject(other, 10000) != WAIT_OBJECT_0) {
+                fprintf(stderr, "a touch waiting for shm_lock holds the input lock\n");
+                exit(1); /* both threads still use the handle */
+            }
             CloseHandle(other);
         }
     }

@@ -16,7 +16,7 @@ static modavd_handle open_frame(int port)
 }
 
 /* captures counts whole frames; the reader goes on until told to stop. */
-typedef struct reader { modavd_handle h; int w; int failed; atomic_int captures, stop; } reader;
+typedef struct reader { modavd_handle h; int w; atomic_int failed, captures, stop; } reader;
 static void* capture_many(void* opaque)
 {
     reader* r = opaque;
