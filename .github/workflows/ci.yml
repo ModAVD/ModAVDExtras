@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       mutation:
-        description: Deliberately fail the E2E checks after proving all three mutations are caught
+        description: Deliberately fail the E2E checks after proving all seven mutations are caught
         type: boolean
         default: false
 

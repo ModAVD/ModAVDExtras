@@ -149,7 +149,7 @@ def gradient_at(x, y, w, h):
 
 
 @functools.lru_cache(maxsize=24)
-def pattern(w, h, phase):
+def pattern(w, h, phase, boundary=False):
     # Independent host oracle for the guest's opaque bitmap.
     result = bytearray()
     for y in range(h):
@@ -170,6 +170,9 @@ def pattern(w, h, phase):
                           else (0x2813e1 if x < w//2 else 0xc48119))
                 rgb = sum((((corner >> shift & 255)*weight + (rgb >> shift & 255)*(49-weight)+24)//49)
                           << shift for shift in (0,8,16))
+            if not boundary:
+                blue = 0x53 if y < h//3 else 0xc9 if y < 2*h//3 else 0x17
+                rgb = rgb & 0xffff00 | blue
             if phase:
                 rgb ^= 0xffffff
             result.extend(((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, 255))
@@ -253,11 +256,12 @@ class Guest:
         prefix = f"{self.token} {kind} "
         return [line[len(prefix):] for line in data.splitlines() if line.startswith(prefix)]
 
-    def show(self, phase=0, moving=False, landscape=False):
+    def show(self, phase=0, moving=False, landscape=False, boundary=False):
         self.token += 1
         adb("shell", "am", "start", "-S", "-W", "-n", APP + "/.Probe",
             "--es", "token", str(self.token), "--ei", "phase", str(phase),
-            "--ez", "moving", str(moving).lower(), "--ez", "landscape", str(landscape).lower())
+            "--ez", "moving", str(moving).lower(), "--ez", "landscape", str(landscape).lower(),
+            "--ez", "boundary", str(boundary).lower())
 
         def ready():
             lines = self.events("READY")
@@ -452,11 +456,67 @@ def static_capture(lib, guest, phase=0, landscape=False, geometry=None):
         check(source_error is not None and all(e is not None for e in pixel_errors),
               "shared readback differed from guest pattern beyond strictly bounded gradient error")
         if MUTATE and not REDS:
-            mutation_check("pixels", lambda: assert_pixels(
+            # The first scenario is portrait. Exercise the very same acceptance
+            # oracle with real API row/channel mistakes and single-byte corruptions.
+            mutation_check("pixels-row", lambda: assert_pixels(
                 lib.capture(handle, RGBA, BOTTOM_UP, fw, fh)[1], physical_ref, RGBA, False, fw, fh, "wrong row orientation"))
+            mutation_check("pixels-channel", lambda: assert_pixels(
+                lib.capture(handle, BGRA, 0, fw, fh)[1], physical_ref, RGBA, False, fw, fh, "wrong channel order"))
+            solid = 4*((fh//2)*fw + fw//6)
+            grad = 4*((fh//2)*fw + 5*fw//6)
+            for label, offset, delta in (("pixels-solid", solid, 1),
+                                         ("pixels-alpha", solid+3, -1),
+                                         ("pixels-gradient", grad, -2)):
+                corrupted = bytearray(shared)
+                expected = physical_ref[offset]
+                corrupted[offset] = expected + delta if 0 <= expected+delta <= 255 else expected-delta
+                mutation_check(label, lambda: assert_pixels(
+                    bytes(corrupted), physical_ref, RGBA, False, fw, fh, label))
     finally:
         lib.close_(handle)
     return w, h
+
+
+def boundary_probe(lib, guest, phase):
+    """Retain the original hard-edge chart as an independent stock-renderer diagnostic.
+
+    Do not mark the original exact pixel comparison as passed if it failed.
+    Unexpected locations/magnitudes, alpha errors and solid-corner corruption
+    still fail CI. The strict chart separately checks every pixel and conversion.
+    """
+    w, h = guest.show(phase=phase, boundary=True)
+    reference = pattern(w, h, phase, True)
+    poll(lambda: True if get_guest_frame(w, h) == reference else None, 15,
+         "boundary chart guest bitmap differs from intended pattern")
+    handle = lib.open()
+    try:
+        capture_layout(lib, handle, w, h)
+        info, actual = wait_frame(lib, handle, w, h, (reference,))
+        counts, largest = [0]*4, [0]*4
+        columns = {}
+        unexpected = []
+        for i, (a, b) in enumerate(zip(actual, reference)):
+            if a == b:
+                continue
+            x, y, c = i//4 % w, i//4 // w, i % 4
+            delta = abs(a-b)
+            counts[c] += 1
+            largest[c] = max(largest[c], delta)
+            columns[x] = columns.get(x, 0)+1
+            if (c == 3 or delta > 1 or x not in (4, 2*w//3, w-4)
+                    or corner_weight(x,y,w,h) == 49):
+                if len(unexpected) < 24:
+                    unexpected.append((x,y,c,a,b))
+        if actual != reference:
+            pixel_diagnostics(actual, reference, w, h)
+        record("stock-boundary-diagnostic", width=w, height=h, phase=phase, frame=info.frame_number,
+               guest_exact=True, shared_exact=actual == reference,
+               strict_gradient_oracle_pass=pixel_error(actual, reference, RGBA, False, w, h) is not None,
+               different_channels=counts, max_channel_difference=largest, columns=columns,
+               unexpected=unexpected)
+        check(not unexpected, "stock boundary diagnostic has different errors than the observed one-LSB transition interpolation")
+    finally:
+        lib.close_(handle)
 
 
 def dynamic_capture(lib, guest):
@@ -730,6 +790,7 @@ def main():
         case("increased-size", lambda: check(rw>w and rh>h, "physical resolution did not increase"))
         case("reopened-after-resize", lambda: capture_geometry(lib, rw, rh, "reopened-after-resize"))
         case("resized-pixels", lambda: static_capture(lib, guest, phase=1, geometry=(rw,rh)))
+        case("resized-boundary-diagnostic", lambda: boundary_probe(lib, guest, 1))
         (OUT / "guest-resized.log").write_bytes(adb("logcat", "-d", "-s", "ExtrasProbe:I", "-v", "raw"))
         emu.stop(killed=True)
         case("hard-kill-exit", lambda: after_exit(lib, True))
@@ -739,12 +800,14 @@ def main():
         case("restart-size", lambda: check((nw,nh)==(rw,rh), "restart size changed"))
         case("reopened-after-hard-kill", lambda: capture_geometry(lib, nw, nh, "reopened-after-hard-kill"))
         case("restarted-pixels", lambda: static_capture(lib, guest, phase=0, geometry=(nw,nh)))
+        case("restarted-boundary-diagnostic", lambda: boundary_probe(lib, guest, 0))
         (OUT / "guest-restarted.log").write_bytes(adb("logcat", "-d", "-s", "ExtrasProbe:I", "-v", "raw"))
         emu.stop()
         check(not failures, f"failed scenarios: {failures}")
         if MUTATE:
-            check(set(REDS) == {"pixels", "input", "lifecycle"}, f"missing mutant receipts: {REDS}")
-            raise SystemExit("Deliberately failing CI after all three wrong-result mutations were detected")
+            check(set(REDS) == {"pixels-row", "pixels-channel", "pixels-solid", "pixels-alpha",
+                                "pixels-gradient", "input", "lifecycle"}, f"missing mutant receipts: {REDS}")
+            raise SystemExit("Deliberately failing CI after all seven wrong-result mutations were detected")
         check(len(SAMPLES) >= 8, "missing scenario receipts")
         log("ALL E2E CHECKS PASSED (stock emulator, legacy frame counter)")
     finally:

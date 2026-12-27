@@ -34,7 +34,7 @@ public final class Probe extends Activity {
             ? ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         immersive();
-        setContentView(new Pattern(moving, phase));
+        setContentView(new Pattern(moving, phase, getIntent().getBooleanExtra("boundary", false)));
     }
     @Override public void onWindowFocusChanged(boolean focus) {
         super.onWindowFocusChanged(focus);
@@ -47,12 +47,14 @@ public final class Probe extends Activity {
 
     private final class Pattern extends View {
         private final boolean moving;
+        private final boolean boundary;
         private int phase;
         private Bitmap[] pictures;
         private boolean announced;
-        Pattern(boolean moving, int phase) {
+        Pattern(boolean moving, int phase, boolean boundary) {
             super(Probe.this);
             this.moving = moving;
+            this.boundary = boundary;
             this.phase = phase;
             setFocusableInTouchMode(true);
             requestFocus();
@@ -83,6 +85,13 @@ public final class Probe extends Activity {
                             mixed |= ((c + 24) / 49) << shift;
                         }
                         rgb = mixed;
+                    }
+                    if (!boundary) {
+                        // Three blue stripes are constant along each row; distinguish
+                        // row order/channels without a horizontal blue edge that the
+                        // stock readback renderer may interpolate by one LSB.
+                        int blue = y < h / 3 ? 0x53 : y < 2 * h / 3 ? 0xc9 : 0x17;
+                        rgb = (rgb & 0xffff00) | blue;
                     }
                     pixels[y * w + x] = 0xff000000 | (invert == 0 ? rgb : rgb ^ 0xffffff);
                 }
