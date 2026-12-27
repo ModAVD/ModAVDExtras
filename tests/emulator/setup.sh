@@ -4,13 +4,16 @@ set -euo pipefail
 test "${GITHUB_ACTIONS:-}" = true && test "${RUNNER_OS:-}" = Linux
 test -c /dev/kvm
 sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+# Recent hosted runner images omit libpulse, required even for the headless emulator binary.
+sudo apt-get update -qq
+sudo apt-get install -y --no-install-recommends libpulse0
 export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
 image='system-images;android-35;google_apis;x86_64'
 sdkmanager --install platform-tools emulator 'platforms;android-35' 'build-tools;35.0.0' "$image"
 emulator -accel-check
 out="$RUNNER_TEMP/extras-e2e"
 mkdir -p "$out" "$out/classes" "$out/dex" "$RUNNER_TEMP/extras-signing"
-emulator -version >"$out/emulator-version.txt" 2>&1
+emulator -version 2>&1 | tee "$out/emulator-version.txt"
 sdkmanager --list_installed >"$out/sdk-versions.txt"
 # Create both physical sizes without modifying a running device's backing store.
 export ANDROID_AVD_HOME="$RUNNER_TEMP/extras-avds"
