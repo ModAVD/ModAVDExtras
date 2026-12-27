@@ -81,7 +81,8 @@ def main():
             releases = stable if sys.platform == "darwin" else stable[:1]
             tag, a = next(((r["tag_name"], a) for r in releases for a in r["assets"] if a["name"] == name), (None, None))
             if not a:
-                raise SystemExit("no release has " + name)
+                checked = ", ".join(r["tag_name"] for r in releases)
+                raise SystemExit(f"no release has {name}; checked release tags: {checked}")
             payload = get(f"https://github.com/{REPO}/releases/download/{tag}/{name}")
             if a["digest"] != "sha256:" + hashlib.sha256(payload).hexdigest() or len(payload) != a["size"]:
                 raise SystemExit("official release digest/size mismatch: " + name)

@@ -733,9 +733,20 @@ static DWORD WINAPI touch_once(LPVOID arg)
     return (DWORD)modavd_touch_down((modavd_handle)arg, 0, 0, 1, 1, 0);
 }
 
-/* The emulator exits while a touch is on its way: the thread that notices
- * unmaps the frame under shm_lock, so the touch must read the display size
- * under it too, and finds no mapping instead of a freed one. */
+static HANDLE header_arrived;
+static HANDLE header_continue;
+
+static void pause_header_read(void)
+{
+    if (!SetEvent(header_arrived) || WaitForSingleObject(header_continue, INFINITE) != WAIT_OBJECT_0) {
+        fprintf(stderr, "header-read rendezvous failed\n");
+        exit(1);
+    }
+}
+
+/* The emulator exits just as a touch is about to read the mapping. Pause the
+ * test-only reader at that exact point. A concurrent input request must
+ * complete before we unmap and let the touch acquire shm_lock. */
 static void test_touch_while_unmapping(void)
 {
     fake_frame f;
@@ -743,34 +754,44 @@ static void test_touch_while_unmapping(void)
     if (!h) {
         return;
     }
+    header_arrived = CreateEventW(NULL, TRUE, FALSE, NULL);
+    header_continue = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!header_arrived || !header_continue) {
+        fprintf(stderr, "could not create header-read rendezvous events\n");
+        exit(1);
+    }
+    mx_test_before_header_lock = pause_header_read;
     AcquireSRWLockExclusive((PSRWLOCK)&h->shm_lock);
     HANDLE t = CreateThread(NULL, 0, touch_once, h, 0, NULL);
-    CHECK(t != NULL);
-    if (t) {
-        CHECK_EQ(WaitForSingleObject(t, 300), WAIT_TIMEOUT);
-        /* The waiting touch must not hold the input lock. */
-        HANDLE other = CreateThread(NULL, 0, ask_capabilities, h, 0, NULL);
-        CHECK(other != NULL);
-        if (other) {
-            if (WaitForSingleObject(other, 10000) != WAIT_OBJECT_0) {
-                fprintf(stderr, "a touch waiting for shm_lock holds the input lock\n");
-                exit(1); /* both threads still use the handle */
-            }
-            CloseHandle(other);
-        }
+    if (!t || WaitForSingleObject(header_arrived, 10000) != WAIT_OBJECT_0) {
+        fprintf(stderr, "touch did not reach the header-read rendezvous\n");
+        exit(1);
     }
+    /* The touch has reached mx_read_header but cannot proceed. If it holds
+     * the input lock already, this capabilities query cannot finish. */
+    HANDLE other = CreateThread(NULL, 0, ask_capabilities, h, 0, NULL);
+    if (!other || WaitForSingleObject(other, 10000) != WAIT_OBJECT_0) {
+        fprintf(stderr, "a touch waiting for shm_lock holds the input lock\n");
+        exit(1); /* both threads may still use the handle */
+    }
+    CloseHandle(other);
+    /* Let the touch go on while shm_lock is still held: it must wait for the
+     * lock. Without it the read would run into the unmapping. */
+    CHECK(SetEvent(header_continue));
+    CHECK_EQ(WaitForSingleObject(t, 300), WAIT_TIMEOUT);
     mx_shm_close(&h->shm); /* as emulator_exited() does */
     ReleaseSRWLockExclusive((PSRWLOCK)&h->shm_lock);
-    if (t) {
-        DWORD rc = 0;
-        if (WaitForSingleObject(t, 10000) != WAIT_OBJECT_0) {
-            fprintf(stderr, "the touch never came back\n");
-            exit(1); /* it still uses the handle */
-        }
-        CHECK(GetExitCodeThread(t, &rc));
-        CHECK_EQ((int)rc, MODAVD_E_NOT_READY);
-        CloseHandle(t);
+    if (WaitForSingleObject(t, 10000) != WAIT_OBJECT_0) {
+        fprintf(stderr, "the touch never came back\n");
+        exit(1);
     }
+    DWORD rc = 0;
+    CHECK(GetExitCodeThread(t, &rc));
+    CHECK_EQ((int)rc, MODAVD_E_NOT_READY);
+    CloseHandle(t);
+    mx_test_before_header_lock = NULL;
+    CloseHandle(header_arrived);
+    CloseHandle(header_continue);
     modavd_close(h);
     fake_frame_destroy(&f);
     stop_console();

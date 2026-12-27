@@ -124,7 +124,8 @@ MODAVD_API const char* modavd_strerror(int err);
 
 /* Log sink for the whole library; NULL turns logging off (the default).
  * The callback may be called from any thread; msg has no trailing newline.
- * It must not call this library: it may run while a handle is locked. */
+ * It must return promptly and must not wait for a thread that is calling this
+ * library. It must not call this library: it may run while a handle is locked. */
 typedef void (*modavd_log_fn)(int level, const char* msg, void* user);
 MODAVD_API void modavd_set_log(modavd_log_fn fn, void* user);
 

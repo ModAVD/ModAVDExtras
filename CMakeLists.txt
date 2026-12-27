@@ -66,8 +66,17 @@ target_link_libraries(test_core PRIVATE mx_core)
 mx_link_system(test_core)
 add_test(NAME test_core COMMAND test_core)
 
-add_executable(test_input tests/test_input.c)
-target_link_libraries(test_input PRIVATE mx_core)
+# On Windows the header-read rendezvous is compiled into this test executable
+# only; the shipping shared library and static core used by the shim omit it.
+if(WIN32)
+  add_executable(test_input tests/test_input.c ${MX_SOURCES})
+  target_include_directories(test_input PRIVATE include src)
+  target_compile_definitions(test_input PRIVATE MODAVD_EXTRAS_STATIC
+    MODAVD_EXTRAS_VERSION="${PROJECT_VERSION}" MX_HEADER_READ_TEST_HOOK)
+else()
+  add_executable(test_input tests/test_input.c)
+  target_link_libraries(test_input PRIVATE mx_core)
+endif()
 mx_link_system(test_input)
 add_test(NAME test_input COMMAND test_input)
 

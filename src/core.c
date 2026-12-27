@@ -574,12 +574,21 @@ int mx_capture_frame(struct modavd_instance* h, uint32_t format, uint32_t flags,
 #endif
 }
 
+#ifdef MX_HEADER_READ_TEST_HOOK
+void (*mx_test_before_header_lock)(void) = NULL;
+#endif
+
 size_t mx_read_header(struct modavd_instance* h, mx_video_info* out)
 {
     size_t size = 0;
     memset(out, 0, sizeof(*out));
 #ifdef _WIN32
     /* emulator_exited() may unmap the region at any time. */
+#ifdef MX_HEADER_READ_TEST_HOOK
+    if (mx_test_before_header_lock) {
+        mx_test_before_header_lock();
+    }
+#endif
     AcquireSRWLockShared((PSRWLOCK)&h->shm_lock);
 #endif
     if (h->shm.view && h->shm.size >= MX_HEADER_SIZE) {
