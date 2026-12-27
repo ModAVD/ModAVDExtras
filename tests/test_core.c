@@ -594,6 +594,17 @@ static void seq_writer_run(seq_writer* wr)
     while (!wr->stop) {
         seq_write_frame(wr->frame, (size_t)wr->w * wr->h);
         ++wr->frames;
+        /* An instrumented reader may take longer than every spin gap. Give it
+         * genuine stable publication windows without reducing churn or the
+         * required number of verified full captures. */
+        if (wr->frames >= 128 && wr->frames % 32 == 0) {
+#ifdef _WIN32
+            Sleep(2);
+#else
+            struct timespec quiet = { 0, 2000000L };
+            nanosleep(&quiet, NULL);
+#endif
+        }
         uint32_t spins = (wr->frames * 7919u) % 40000u;
         for (uint32_t i = 0; i < spins; ++i) {
             idle = idle + 1u;

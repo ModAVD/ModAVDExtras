@@ -674,7 +674,7 @@ static void* parallel_call(void* arg)
             if (!frame) { a->failed=1; break; }
             int rc=modavd_capture(a->handle,0,MODAVD_FMT_BGRA,0,frame,bytes,&info);
             if (rc!=MODAVD_OK || info.width!=1280 || info.height!=720 || info.stride!=5120 ||
-                frame[bytes-4]!=(uint8_t)1279 || frame[bytes-3]!=(uint8_t)719 || frame[bytes-1]!=255)
+                frame[bytes-4]!=(1279u & 255u) || frame[bytes-3]!=(719u & 255u) || frame[bytes-1]!=255)
                 a->failed=1;
             free(frame);
         } else if (a->kind == 1) {
