@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -125,9 +126,15 @@ def main():
     if initial:
         raise RuntimeError("SDK PIN INCOMPLETE: record verified SHA-256 values before running tests")
     sdk.mkdir()
-    for part in ("platform-tools", "platforms", "build-tools", "cmdline-tools", "licenses"):
+    for part in ("platform-tools", "platforms", "build-tools", "licenses"):
         if (host / part).exists():
             (sdk / part).symlink_to(host / part, target_is_directory=True)
+    # avdmanager discovers its SDK from the physical command-line-tools
+    # installation, unlike sdkmanager --sdk_root. A symlink to the hosted
+    # installation listed our pinned package correctly in sdkmanager but
+    # avdmanager saw no valid images. Copy only the installed toolchain.
+    shutil.copytree(host / "cmdline-tools" / "latest", sdk / "cmdline-tools" / "latest",
+                    symlinks=False)
     for key, spec in verified.items():
         target = sdk if key == "emulator" else sdk / "system-images" / "android-35" / "google_apis"
         target.mkdir(parents=True, exist_ok=True)
