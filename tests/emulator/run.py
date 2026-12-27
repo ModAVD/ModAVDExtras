@@ -187,6 +187,50 @@ def equal_pixels(actual, expected, label):
                             + (f", actual={actual[first]}, expected={expected[first]}" if first is not None else ""))
 
 
+def pixel_error(actual, expected, fmt, bottom, w, h):
+    """Return (changed RGB channels, maximum error), or None for any forbidden difference.
+
+    Guest screencap is exact. Stock shared readback on software GPU differs by
+    one unit in gradient R/G channels; solid colors, B and alpha stay exact.
+    Check every pixel and allow that one unit ONLY inside the gradient.
+    """
+    if len(actual) != len(expected):
+        return None
+    if actual == expected:
+        return 0, 0
+    bpp = 3 if fmt == BGR else 4
+    row_size = w*bpp
+    channels = (0, 1) if fmt == RGBA else (2, 1)
+    changed = maximum = 0
+    for row in range(h):
+        y = h-1-row if bottom else row
+        offset = row*row_size
+        got, want = actual[offset:offset+row_size], expected[offset:offset+row_size]
+        if got == want:
+            continue
+        if y < 4 or y >= h-4:
+            return None
+        left = (2*w//3)*bpp
+        right = (w-(12 if y < 12 or y >= h-12 else 4))*bpp
+        if got[:left] != want[:left] or got[right:] != want[right:]:
+            return None
+        for i, (a, b) in enumerate(zip(got[left:right], want[left:right])):
+            if a != b:
+                if i % bpp not in channels or abs(a-b) > 1:
+                    return None
+                changed += 1
+                maximum = 1
+    return changed, maximum
+
+
+def assert_pixels(actual, expected, fmt, bottom, w, h, label):
+    error = pixel_error(actual, expected, fmt, bottom, w, h)
+    if error is None:
+        equal_pixels(actual, expected, label)
+    check(error is not None, label + ": pixel oracle rejected frame")
+    return error
+
+
 def get_guest_frame(w, h):
     # Android screencap.cpp writes width, height, pixel format and color space, then packed rows.
     raw = adb("exec-out", "screencap")
@@ -255,7 +299,7 @@ def wait_frame(lib, handle, w, h, valid):
         result = lib.capture(handle, RGBA, 0, w, h, transient=True)
         if result is None:
             counts[0] += 1
-        elif result[1] in valid:
+        elif any(pixel_error(result[1], candidate, RGBA, False, w, h) is not None for candidate in valid):
             return result
         else:
             counts[1] += 1
@@ -284,6 +328,7 @@ def static_capture(lib, guest, phase=0, landscape=False):
     try:
         wait_frame(lib, handle, w, h, (rgba,))
         frames = []
+        pixel_errors = []
         for fmt in (BGRA, BGR, RGBA):
             for flag in (0, BOTTOM_UP):
                 probe = FrameInfo(C.sizeof(FrameInfo))
@@ -293,13 +338,13 @@ def static_capture(lib, guest, phase=0, landscape=False):
                       f"size probe failed rc={rc}")
                 info, actual = lib.capture(handle, fmt, flag, w, h)
                 expected = formatted(rgba, fmt, bool(flag), w, h)
-                equal_pixels(actual, expected, f"{fmt}/{flag}")
+                pixel_errors.append(assert_pixels(actual, expected, fmt, bool(flag), w, h, f"{fmt}/{flag}"))
                 frames.append(info.frame_number)
         record("static-six-formats", width=w, height=h, phase=phase, landscape=landscape,
-               comparisons=6, pixels_each=w*h, rgb_and_alpha_error=0, frames=frames)
+               comparisons=6, pixels_each=w*h, gradient_channel_errors=pixel_errors, frames=frames)
         if MUTATE and not REDS:
-            mutation_check("pixels", lambda: equal_pixels(
-                lib.capture(handle, RGBA, BOTTOM_UP, w, h)[1], rgba, "wrong row orientation"))
+            mutation_check("pixels", lambda: assert_pixels(
+                lib.capture(handle, RGBA, BOTTOM_UP, w, h)[1], rgba, RGBA, False, w, h, "wrong row orientation"))
     finally:
         lib.close_(handle)
     return w, h
@@ -310,6 +355,7 @@ def dynamic_capture(lib, guest):
     patterns = [pattern(w, h, n) for n in (0, 1)]
     handle = lib.open()
     numbers, phases, not_ready = [], [], 0
+    errors = []
     try:
         wait_frame(lib, handle, w, h, patterns)
         until = time.monotonic() + 8
@@ -319,18 +365,23 @@ def dynamic_capture(lib, guest):
                 not_ready += 1
             else:
                 info, pixels = result
-                check(pixels in patterns, "dynamic successful capture is not either whole known frame (tear or corruption)")
+                matches = [(index, pixel_error(pixels, p, RGBA, False, w, h)) for index, p in enumerate(patterns)]
+                matches = [(index, diff) for index, diff in matches if diff is not None]
+                check(len(matches) == 1, "dynamic successful capture is not exactly one whole known frame (tear or corruption)")
+                phase, error = matches[0]
+                errors.append(error)
                 if numbers:
                     delta = (info.frame_number - numbers[-1]) & 0xffffffff
                     check(delta < 0x80000000, "frame number regressed")
                 numbers.append(info.frame_number)
-                phases.append(patterns.index(pixels))
+                phases.append(phase)
             time.sleep(0.025)
         check(len(set(numbers)) >= 8 and len(phases) >= 40, "not enough successful distinct frames")
         changes = sum(a != b for a, b in zip(phases, phases[1:]))
         check(changes >= 6, "not enough actual pattern changes")
         record("moving-whole-frames", successful=len(phases), distinct_numbers=len(set(numbers)),
-               pattern_changes=changes, not_ready=not_ready, torn=0)
+               pattern_changes=changes, not_ready=not_ready, torn=0,
+               max_gradient_error=max(e[1] for e in errors), max_changed_channels=max(e[0] for e in errors))
     finally:
         lib.close_(handle)
 
@@ -472,7 +523,7 @@ class Emulator:
         self.output = self.path.open("wb")
         self.proc = sp.Popen(["emulator", "@" + avd, "-port", str(PORT), "-no-window",
                              "-no-snapshot", "-no-boot-anim", "-no-audio", "-gpu", "swiftshader_indirect",
-                             "-accel", "on", "-cores", "2", "-memory", "2048", "-share-vid"],
+                             "-accel", "on", "-cores", "2", "-memory", "2048", "-share-vid", "-no-metrics"],
                             stdout=self.output, stderr=sp.STDOUT, start_new_session=True)
         self.name = name
 

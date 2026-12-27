@@ -96,6 +96,8 @@ static struct {
     test_flag mute;      /* take connections and read, but never answer (MUTE_*) */
     test_flag stop;
     test_flag event_key;  /* the console has "event key" */
+    test_flag bad_token; /* answer KO to "auth" */
+    test_flag refuse;    /* answer KO to everything but "auth" and the two questions below */
     test_flag ime_active; /* "ime status": the host input method is connected and a text field has the focus */
 } g_con;
 
@@ -184,6 +186,12 @@ static void serve_client(sock_t c)
             else if (strcmp(last, "ime status") == 0) {
                 reply = g_con.ime_active ? "connected=1\r\nversion=1\r\ntextmode=0\r\nactive=1\r\nOK\r\n"
                                          : "connected=1\r\nversion=1\r\ntextmode=0\r\nactive=0\r\nOK\r\n";
+            }
+            else if (g_con.bad_token && strncmp(last, "auth ", 5) == 0) {
+                reply = "KO: authentication token does not match\r\n";
+            }
+            else if (g_con.refuse && strncmp(last, "auth ", 5) != 0) {
+                reply = "KO: refused\r\n";
             }
             send_reply(c, reply);
         }
@@ -467,6 +475,15 @@ static void test_key_and_text_commands(void)
     CHECK_EQ(newline, 0);
     CHECK(mx_text_commit_command(big, sizeof(big), &p, &newline) > 0);
     CHECK_STR(big, "ime commit \xe4\xb8\xad!");
+
+    /* not UTF-8: continuation bytes only. Every call must take some of them,
+     * or modavd_input_text() never returns. */
+    char broken[2 * MX_COMMIT_CHUNK + 8];
+    memset(broken, 0x80, sizeof(broken) - 1);
+    broken[sizeof(broken) - 1] = '\0';
+    p = broken;
+    CHECK_EQ(mx_text_commit_command(big, sizeof(big), &p, &newline), 11 + MX_COMMIT_CHUNK);
+    CHECK_EQ(p - broken, MX_COMMIT_CHUNK);
 }
 
 /* Opens a handle on the fake console and frame; NULL (and a failure counted) if that fails. */
@@ -655,6 +672,128 @@ static void test_no_reply(void)
     modavd_set_log(NULL, NULL);
 }
 
+/* The console refuses the token: no command was sent, so there is no answer to look into. */
+static void test_refused_token(void)
+{
+    fake_frame f;
+    modavd_handle h = open_fake(&f);
+    if (!h) {
+        return;
+    }
+    g_con.bad_token = 1;
+    g_con.event_key = 1;
+    CHECK(!(modavd_capabilities(h) & MODAVD_CAP_KEY));
+    CHECK_EQ(modavd_key(h, 0, 4, 1), MODAVD_E_IO);
+    CHECK_EQ(modavd_touch_down(h, 0, 0, 1, 1, 0), MODAVD_E_IO);
+    CHECK_EQ(modavd_input_text(h, "a"), MODAVD_E_IO);
+    for (int i = 0; i < g_con.count; ++i) {
+        CHECK(strncmp(g_con.lines[i], "auth ", 5) == 0);
+    }
+    g_con.bad_token = 0;
+    CHECK(modavd_capabilities(h) & MODAVD_CAP_KEY); /* asked again on the new session */
+    modavd_close(h);
+    fake_frame_destroy(&f);
+    stop_console();
+}
+
+/* What the user types is not for the log, also when the emulator refuses it. */
+static void test_refused_text_is_not_logged(void)
+{
+    fake_frame f;
+    modavd_handle h = open_fake(&f);
+    if (!h) {
+        return;
+    }
+    g_log[0] = '\0';
+    modavd_set_log(log_sink, NULL);
+    g_con.refuse = 1;
+    CHECK_EQ(modavd_input_text(h, "hunter2"), MODAVD_E_IO);
+    CHECK_STR(g_con.lines[g_con.count - 1], "event text hunt");
+    CHECK(strstr(g_log, "event text -> KO") != NULL);
+    g_con.ime_active = 1;
+    CHECK_EQ(modavd_input_text(h, "hunter2"), MODAVD_E_IO);
+    CHECK_STR(g_con.lines[g_con.count - 1], "ime commit hunter2");
+    CHECK(strstr(g_log, "ime commit -> KO") != NULL);
+    CHECK(strstr(g_log, "hunt") == NULL);
+    modavd_set_log(NULL, NULL);
+    modavd_close(h);
+    fake_frame_destroy(&f);
+    stop_console();
+}
+
+#ifdef _WIN32
+static DWORD WINAPI ask_capabilities(LPVOID arg)
+{
+    modavd_capabilities((modavd_handle)arg);
+    return 0;
+}
+
+static DWORD WINAPI touch_once(LPVOID arg)
+{
+    return (DWORD)modavd_touch_down((modavd_handle)arg, 0, 0, 1, 1, 0);
+}
+
+static HANDLE header_arrived;
+static HANDLE header_continue;
+
+static void pause_header_read(void)
+{
+    if (!SetEvent(header_arrived) || WaitForSingleObject(header_continue, INFINITE) != WAIT_OBJECT_0) {
+        fprintf(stderr, "header-read rendezvous failed\n");
+        exit(1);
+    }
+}
+
+/* The emulator exits just as a touch is about to read the mapping. Pause the
+ * test-only reader at that exact point. A concurrent input request must
+ * complete before we unmap and let the touch acquire shm_lock. */
+static void test_touch_while_unmapping(void)
+{
+    fake_frame f;
+    modavd_handle h = open_fake(&f);
+    if (!h) {
+        return;
+    }
+    header_arrived = CreateEventW(NULL, TRUE, FALSE, NULL);
+    header_continue = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!header_arrived || !header_continue) {
+        fprintf(stderr, "could not create header-read rendezvous events\n");
+        exit(1);
+    }
+    mx_test_before_header_lock = pause_header_read;
+    AcquireSRWLockExclusive((PSRWLOCK)&h->shm_lock);
+    HANDLE t = CreateThread(NULL, 0, touch_once, h, 0, NULL);
+    if (!t || WaitForSingleObject(header_arrived, 10000) != WAIT_OBJECT_0) {
+        fprintf(stderr, "touch did not reach the header-read rendezvous\n");
+        exit(1);
+    }
+    /* The touch has reached mx_read_header but cannot proceed. If it holds
+     * the input lock already, this capabilities query cannot finish. */
+    HANDLE other = CreateThread(NULL, 0, ask_capabilities, h, 0, NULL);
+    if (!other || WaitForSingleObject(other, 10000) != WAIT_OBJECT_0) {
+        fprintf(stderr, "a touch waiting for shm_lock holds the input lock\n");
+        exit(1); /* both threads may still use the handle */
+    }
+    CloseHandle(other);
+    mx_shm_close(&h->shm); /* as emulator_exited() does */
+    ReleaseSRWLockExclusive((PSRWLOCK)&h->shm_lock);
+    if (!SetEvent(header_continue) || WaitForSingleObject(t, 10000) != WAIT_OBJECT_0) {
+        fprintf(stderr, "the touch never came back\n");
+        exit(1);
+    }
+    DWORD rc = 0;
+    CHECK(GetExitCodeThread(t, &rc));
+    CHECK_EQ((int)rc, MODAVD_E_NOT_READY);
+    CloseHandle(t);
+    mx_test_before_header_lock = NULL;
+    CloseHandle(header_arrived);
+    CloseHandle(header_continue);
+    modavd_close(h);
+    fake_frame_destroy(&f);
+    stop_console();
+}
+#endif
+
 /* One shared handle, independent capture, contact and key users; each worker
  * reports privately and the main thread observes results only after join. */
 typedef struct parallel_arg { modavd_handle handle; unsigned kind; int failed; } parallel_arg;
@@ -748,6 +887,11 @@ int main(void)
     test_keys_and_text_old_emulator();
     test_keys_new_emulator();
     test_no_reply();
+    test_refused_token();
+    test_refused_text_is_not_logged();
+#ifdef _WIN32
+    test_touch_while_unmapping();
+#endif
     test_parallel_callers();
 #ifdef _WIN32
     WSACleanup();

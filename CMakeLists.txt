@@ -66,8 +66,17 @@ target_link_libraries(test_core PRIVATE mx_core)
 mx_link_system(test_core)
 add_test(NAME test_core COMMAND test_core)
 
-add_executable(test_input tests/test_input.c)
-target_link_libraries(test_input PRIVATE mx_core)
+# On Windows the header-read rendezvous is compiled into this test executable
+# only; the shipping shared library and static core used by the shim omit it.
+if(WIN32)
+  add_executable(test_input tests/test_input.c ${MX_SOURCES})
+  target_include_directories(test_input PRIVATE include src)
+  target_compile_definitions(test_input PRIVATE MODAVD_EXTRAS_STATIC
+    MODAVD_EXTRAS_VERSION="${PROJECT_VERSION}" MX_HEADER_READ_TEST_HOOK)
+else()
+  add_executable(test_input tests/test_input.c)
+  target_link_libraries(test_input PRIVATE mx_core)
+endif()
 mx_link_system(test_input)
 add_test(NAME test_input COMMAND test_input)
 
@@ -115,4 +124,23 @@ if(WIN32)
   target_link_libraries(test_lifecycle_windows PRIVATE mx_core psapi ws2_32)
   add_test(NAME lifecycle_windows COMMAND test_lifecycle_windows)
   set_tests_properties(lifecycle_windows PROPERTIES TIMEOUT 120)
+endif()
+
+# libFuzzer targets for CI (clang on Linux); nothing here goes into the libraries.
+option(MODAVD_EXTRAS_FUZZ "Build the fuzz targets" OFF)
+if(MODAVD_EXTRAS_FUZZ)
+  function(mx_add_fuzzer name)
+    add_executable(fuzz_${name} tests/fuzz/fuzz_${name}.c ${ARGN})
+    target_include_directories(fuzz_${name} PRIVATE include src)
+    target_compile_definitions(fuzz_${name} PRIVATE MODAVD_EXTRAS_STATIC)
+    target_compile_options(fuzz_${name} PRIVATE -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+    target_link_options(fuzz_${name} PRIVATE -fsanitize=fuzzer,address,undefined)
+    mx_link_system(fuzz_${name})
+  endfunction()
+  mx_add_fuzzer(frame ${MX_SOURCES})
+  mx_add_fuzzer(text ${MX_SOURCES})
+  # fuzz_console.c includes console.c itself.
+  set(MX_SOURCES_NO_CONSOLE ${MX_SOURCES})
+  list(REMOVE_ITEM MX_SOURCES_NO_CONSOLE src/console.c)
+  mx_add_fuzzer(console ${MX_SOURCES_NO_CONSOLE})
 endif()

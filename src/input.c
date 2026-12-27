@@ -106,6 +106,9 @@ struct mx_input* mx_input_create(int console_port)
  * (the emulator restarted, or closed an idle session). Caller holds the lock. */
 static int query_locked(struct mx_input* in, const char* command, char* reply, size_t cap)
 {
+    if (cap) {
+        reply[0] = '\0'; /* opening the session can fail before anything is asked */
+    }
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (in->console.sock == -1) {
             int rc = mx_console_open(in->port, MX_INPUT_TIMEOUT_MS, &in->console);
@@ -127,7 +130,12 @@ static int send_locked(struct mx_input* in, const char* command)
 {
     int rc = query_locked(in, command, NULL, 0);
     if (rc == MODAVD_E_IO) {
-        mx_log(MODAVD_LOG_WARN, "console %d: %s -> KO", in->port, command);
+        /* Only the command's name: the rest may be text the user typed. */
+        size_t name = strcspn(command, " ");
+        if (command[name]) {
+            name += 1 + strcspn(command + name + 1, " ");
+        }
+        mx_log(MODAVD_LOG_WARN, "console %d: %.*s -> KO", in->port, (int)name, command);
     }
     return rc;
 }
@@ -169,9 +177,10 @@ void mx_input_destroy(struct mx_input* in)
 /* Display size from the shared frame header; 0 when nothing was published. */
 static void display_size(modavd_handle h, int* w, int* hgt)
 {
-    const volatile mx_video_info* vi = (const volatile mx_video_info*)h->shm.view;
-    *w = vi ? (int)vi->width : 0;
-    *hgt = vi ? (int)vi->height : 0;
+    mx_video_info vi;
+    mx_read_header(h, &vi);
+    *w = vi.width <= INT32_MAX ? (int)vi.width : 0;
+    *hgt = vi.height <= INT32_MAX ? (int)vi.height : 0;
 }
 
 static int touch(modavd_handle h, int display, int action, int contact, int x, int y, int pressure)
@@ -189,7 +198,13 @@ static int touch(modavd_handle h, int display, int action, int contact, int x, i
     uint32_t bit = 1u << contact;
     char cmd[256];
     int rc = MODAVD_OK;
+    int w = 0, hgt = 0;
 
+    /* Before the input lock, so that the two locks are never nested. x and y
+     * belong to the frame the caller saw, so an earlier size is not wrong. */
+    if (action != MX_TOUCH_UP) {
+        display_size(h, &w, &hgt);
+    }
     mx_mutex_lock(&in->lock);
     if (action == MX_TOUCH_UP) {
         /* Lifting a contact that is not down sends nothing. */
@@ -202,8 +217,6 @@ static int touch(modavd_handle h, int display, int action, int contact, int x, i
         return rc;
     }
 
-    int w = 0, hgt = 0;
-    display_size(h, &w, &hgt);
     if (w <= 0 || hgt <= 0) {
         mx_mutex_unlock(&in->lock);
         return MODAVD_E_NOT_READY;
@@ -415,9 +428,15 @@ int mx_text_commit_command(char* buf, size_t cap, const char** text, int* newlin
         ++len;
     }
     if (p[len] && p[len] != '\n') {
-        /* Cut in front of a UTF-8 sequence, not inside one. */
-        while (len > 0 && ((unsigned char)p[len] & 0xc0) == 0x80) {
-            --len;
+        /* Cut in front of a UTF-8 sequence, not inside one. A sequence has at
+         * most three continuation bytes; more are not UTF-8 and are cut
+         * anywhere, so that every call takes something. */
+        size_t cut = len;
+        while (len - cut < 3 && ((unsigned char)p[cut] & 0xc0) == 0x80) {
+            --cut;
+        }
+        if (((unsigned char)p[cut] & 0xc0) != 0x80) {
+            len = cut;
         }
     }
     int n = 0;
@@ -454,7 +473,7 @@ static int key_command_locked(struct mx_input* in)
     /* Without arguments it presses nothing: the usage if the command is there, "bad sub-command" if not. */
     char reply[512];
     int rc = query_locked(in, "event key", reply, sizeof(reply));
-    if (rc == MODAVD_E_NOT_FOUND || rc == MODAVD_E_NO_REPLY) {
+    if (in->console.sock == -1) { /* not asked: no session, or the token was refused */
         return rc;
     }
     in->key_cmd = strstr(reply, "usage: event key") ? 1 : -1;
@@ -466,7 +485,7 @@ static int ime_ready_locked(struct mx_input* in)
 {
     char reply[512];
     int rc = query_locked(in, "ime status", reply, sizeof(reply));
-    if (rc == MODAVD_E_NOT_FOUND || rc == MODAVD_E_NO_REPLY) {
+    if (in->console.sock == -1) {
         return rc;
     }
     return rc == MODAVD_OK && strstr(reply, "connected=1") && strstr(reply, "active=1");

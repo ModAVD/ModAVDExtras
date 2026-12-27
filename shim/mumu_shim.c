@@ -206,10 +206,10 @@ EXPORT int nemu_connect(const wchar_t* path, int index)
         shim_log("connect index=%d port=%d: shared memory unavailable (%s)", index, port, modavd_strerror(rc));
         return 0;
     }
-    const volatile mx_video_info* vi = (const volatile mx_video_info*)h->shm.view;
-    uint32_t fps = vi->fps;
-    shim_log("connect index=%d port=%d handle=%d %ux%u fps=%u frame=%u size=%zu%s", index, port, handle, vi->width,
-             vi->height, fps & MX_FPS_MASK, vi->frame_number, h->shm.size, (fps & MX_FPS_SEQLOCK) ? " seqlock" : "");
+    mx_video_info vi;
+    size_t region = mx_read_header(h, &vi);
+    shim_log("connect index=%d port=%d handle=%d %ux%u fps=%u frame=%u size=%zu%s", index, port, handle, vi.width,
+             vi.height, vi.fps & MX_FPS_MASK, vi.frame_number, region, (vi.fps & MX_FPS_SEQLOCK) ? " seqlock" : "");
 
     EnterCriticalSection(&g_lock);
     if (g_slots[handle - 1]) {

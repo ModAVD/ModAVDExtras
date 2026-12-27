@@ -191,6 +191,18 @@ struct modavd_instance {
 int mx_capture_frame(struct modavd_instance* h, uint32_t format, uint32_t flags, void* buf, size_t buf_size,
                      modavd_frame_info* info);
 
+/* Copies the header of the handle's region and returns the region's size, or
+ * zeroes *out and returns 0 when nothing is mapped (Windows: the emulator
+ * exited). Outside core.c read the header only through this: on Windows the
+ * mapping can go away while another thread uses the handle. */
+size_t mx_read_header(struct modavd_instance* h, mx_video_info* out);
+
+#ifdef MX_HEADER_READ_TEST_HOOK
+/* Only test_input on Windows defines this. Stop just before reading the
+ * mapping so the test can check lock order and simulate unmapping. */
+extern void (*mx_test_before_header_lock)(void);
+#endif
+
 /* Windows: process id of the program listening on 127.0.0.1:port (or any
  * address) over TCP, 0 when none. */
 unsigned long mx_console_owner_pid(int port);

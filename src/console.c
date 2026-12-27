@@ -102,7 +102,7 @@ static void log_no_reply(int level, int port, const char* to, int err)
     }
 }
 
-/* Reads until a line "OK" (returns 1) or a line starting with "KO" (returns 0).
+/* Reads until a whole "OK" line (returns 1) or a whole "KO" line (returns 0).
  * Returns -1 on a socket error, a timeout, a closed connection (*err = 0) or an
  * overlong reply. */
 static int read_until_ok(mx_socket s, char* buf, int cap, int* err)
@@ -124,9 +124,14 @@ static int read_until_ok(mx_socket s, char* buf, int cap, int* err)
             int end = scanned - 1;
             if (end > line && buf[end - 1] == '\r') --end;
             int count = end - line;
-            if (count == 2 && memcmp(buf + line, "OK", 2) == 0) return 1;
-            if (count >= 2 && memcmp(buf + line, "KO", 2) == 0 &&
-                (count == 2 || buf[line + 2] == ':')) return 0;
+            /* "OK" and "KO: reason", but some commands say "OK: ..." or "KO usage: ...". */
+            if (count >= 2 && (count == 2 || buf[line + 2] == ':' || buf[line + 2] == ' ')) {
+                int ok = memcmp(buf + line, "OK", 2) == 0;
+                if (ok || memcmp(buf + line, "KO", 2) == 0) {
+                    buf[scanned] = '\0'; /* the reply ends here, whatever came with it */
+                    return ok;
+                }
+            }
             line = scanned;
         }
         if (len >= cap - 1) {
