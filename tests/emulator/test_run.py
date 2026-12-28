@@ -3,6 +3,7 @@
 for a still picture while adb fails."""
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
 import subprocess as sp
@@ -87,6 +88,82 @@ class StillPicture(unittest.TestCase):
         with mock.patch.object(run, "command", fail), self.assertRaises(sp.CalledProcessError):
             run.adb("shell", "input")
         self.assertEqual(run.SAMPLES[-1]["stderr"], "device offline")
+
+
+class EdgeInputDiagnostics(unittest.TestCase):
+    def run_edge(self, up_action):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)
+            guest = mock.Mock(token=10)
+            guest.show.return_value = (480, 800)
+            lib = mock.Mock()
+            lib.touch_down_.return_value = run.OK
+            lib.touch_up_.return_value = run.OK
+            down = (0, 0, {0: (239.98535, 790.9668, 0.5)})
+            up = (up_action, 0, {0: (239.98535, 790.9668, 0.5)})
+            diagnostic = mock.Mock()
+            with mock.patch.multiple(run, OUT=out, SAMPLES=[], settle_for_touch=mock.Mock(),
+                                     capture_layout=mock.Mock(), next_event=mock.Mock(side_effect=[down, up]),
+                                     edge_failure_input_diagnostics=diagnostic, log=mock.Mock()):
+                if up_action == 3:
+                    with self.assertRaisesRegex(run.OracleFailure, "wrong edge up"):
+                        run.edge_check(lib, guest, 5)
+                    diagnostic.assert_called_once_with("failed-edge-5")
+                else:
+                    run.edge_check(lib, guest, 5)
+                    diagnostic.assert_not_called()
+                trace = json.loads((out / "edge-api-5.json").read_text(encoding="utf-8"))
+            # These are the original coordinates and pressure. Diagnostics
+            # never resend, and a CANCEL must still fail like any wrong UP.
+            handle = lib.open.return_value
+            lib.touch_down_.assert_called_once_with(handle, 0, 0, 240, 791, 512)
+            lib.touch_up_.assert_called_once_with(handle, 0, 0)
+            lib.close_.assert_called_once_with(handle)
+            self.assertEqual(trace["point"], [240, 791])
+            self.assertEqual(trace["guest_up"][0], up_action)
+            self.assertEqual([call["api"] for call in trace["calls"]], ["down", "up"])
+            self.assertEqual([call["rc"] for call in trace["calls"]], [run.OK, run.OK])
+            first, second = trace["calls"]
+            self.assertLessEqual(first["host_start_ns"], first["host_end_ns"])
+            self.assertLessEqual(first["host_end_ns"], trace["host_down_observed_ns"])
+            self.assertLessEqual(trace["host_down_observed_ns"], second["host_start_ns"])
+            self.assertLessEqual(second["host_start_ns"], second["host_end_ns"])
+            self.assertLessEqual(second["host_end_ns"], trace["host_up_observed_ns"])
+
+    def test_exact_up_unchanged(self):
+        self.run_edge(1)
+
+    def test_cancel_still_fails_with_one_up_call_and_diagnostics(self):
+        self.run_edge(3)
+
+    def test_failure_logs_are_read_only(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)
+            with mock.patch.multiple(run, OUT=out, adb=mock.Mock(return_value=b"null\n"), log=mock.Mock()):
+                run.edge_failure_input_diagnostics("failed-edge-5")
+                calls = run.adb.call_args_list
+            self.assertIn(mock.call("shell", "dumpsys", "input"), calls)
+            self.assertIn(mock.call("logcat", "-d", "-v", "threadtime", "-b", "main",
+                                    "-b", "system", "-b", "events", "-t", "2000"), calls)
+            self.assertTrue(all(call.args[:3] != ("shell", "settings", "put") for call in calls))
+            self.assertTrue((out / "failed-edge-5-input.txt").is_file())
+            self.assertTrue((out / "failed-edge-5-input-logcat.log").is_file())
+            self.assertEqual(json.loads((out / "failed-edge-5-input-settings.json").read_text())["navigation_mode"], "null")
+
+    def test_read_only_kernel_trace_stops_on_oracle_failure(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)
+            proc = mock.Mock()
+            proc.poll.return_value = None
+            with mock.patch.multiple(run, OUT=out, adb=mock.Mock(return_value=b"device\n"), log=mock.Mock()), \
+                    mock.patch.object(run.sp, "Popen", return_value=proc) as popen:
+                with self.assertRaisesRegex(run.OracleFailure, "wrong edge up"):
+                    with run.trace_edge_kernel_input():
+                        raise run.OracleFailure("wrong edge up")
+            proc.terminate.assert_called_once()
+            proc.wait.assert_called_once_with(timeout=10)
+            self.assertEqual(popen.call_args.args[0], ["adb", "-s", run.SERIAL, "shell", "getevent", "-lt"])
+            self.assertTrue((out / "edge-kernel-input.log").is_file())
 
 
 if __name__ == "__main__":
