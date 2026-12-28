@@ -2,7 +2,9 @@
 """Run only on the ephemeral GitHub-hosted Linux runner. Public API via ctypes."""
 import ctypes as C
 import functools
+import hashlib
 import json
+import re
 import os
 from pathlib import Path
 import signal
@@ -10,6 +12,7 @@ import struct
 import subprocess as sp
 import sys
 import time
+import zlib
 
 PORT = 5560
 SERIAL = f"emulator-{PORT}"
@@ -19,12 +22,17 @@ MUTATE = os.environ.get("MUTATION", "false") == "true"
 OK, INVALID, NOT_FOUND, NOT_READY, RESIZED, BUFFER, IO, UNSUPPORTED, NO_REPLY = range(0, -9, -1)
 BGRA, BGR, RGBA = 1, 2, 3
 BOTTOM_UP = 1
+SHM_PATH = Path(f"/dev/shm/videmulator{PORT}")
 SAMPLES = []
 REDS = []
 
 
 class OracleFailure(AssertionError):
     pass
+
+
+class EnvironmentNotReady(OracleFailure):
+    """Guest boot/focus/visible-window/stability precondition, not a pixel mismatch."""
 
 
 def check(condition, message):
@@ -263,6 +271,155 @@ def get_guest_frame(w, h):
     return raw[16:]
 
 
+def save_rgba_png(path, pixels, w, h):
+    """Archive the exact raw guest image that was actually compared."""
+    check(len(pixels) == w*h*4, "cannot archive malformed RGBA frame")
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    stride = w*4
+    rows = b"".join(b"\0" + pixels[i:i+stride] for i in range(0, len(pixels), stride))
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" +
+                     chunk(b"IHDR", struct.pack(">2I5B", w, h, 8, 6, 0, 0, 0)) +
+                     chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+def guest_failure_diagnostics(label):
+    """Failure-only snapshot and full focus/window list, on our disposable CI guest."""
+    try:
+        (OUT / f"{label}-windows.txt").write_bytes(adb("shell", "dumpsys", "window"))
+    except (sp.SubprocessError, OSError) as exc:
+        log(f"{label}: window diagnostic unavailable: {exc}")
+    remote = "/data/local/tmp/extras-probe-diagnostic.png"
+    try:
+        adb("shell", "screencap", "-p", remote)
+        adb("pull", remote, str(OUT / f"{label}-guest.png"))
+    except (sp.SubprocessError, OSError) as exc:
+        log(f"{label}: PNG diagnostic unavailable: {exc}")
+    finally:
+        try:
+            adb("shell", "rm", "-f", remote)
+        except (sp.SubprocessError, OSError) as exc:
+            log(f"{label}: diagnostic PNG cleanup unavailable: {exc}")
+
+
+def focused_clear_window(windows):
+    """Look at the Android window manager independently of the expected test image.
+
+    The window list is in top-to-bottom Z order. Reject a shown window above
+    our focused Activity on the same display, including non-focusable overlays.
+    A retained but hidden surface is not an overlay. Keep the entire dump on
+    failure instead of guessing that a status/dialog/launch window was absent.
+    """
+    focus = re.search(r"(?m)^[ \t]*mCurrentFocus=Window\{([^}\r\n]+)\}", windows)
+    if focus is None:
+        return False, "no focused window"
+    fields = focus.group(1).split()
+    if not any(item in (APP + "/.Probe", APP + "/" + APP + ".Probe") for item in fields):
+        return False, "focus is not the Probe: " + focus.group(1)
+    records = list(re.finditer(r"(?m)^[ \t]*Window #\d+ Window\{([^}\r\n]+)\}:", windows))
+    for index, window in enumerate(records):
+        if window.group(1).split()[0] == fields[0]:
+            return True, focus.group(1)
+        end = records[index+1].start() if index+1 < len(records) else len(windows)
+        block = windows[window.end():end]
+        display = re.search(r"\bmDisplayId=(\d+)", block)
+        if display and display.group(1) != "0":
+            continue
+        visibility = re.search(r"\bmViewVisibility=(0x[0-9a-fA-F]+)", block)
+        if visibility and visibility.group(1) != "0x0":
+            continue
+        shown = re.findall(r"(?:\bmSurfaceShown=|\bSurface:\s*shown=)(true|false)", block)
+        visible = ("true" in shown or
+                   (not shown and "mHasSurface=true" in block and "isReadyForDisplay()=true" in block))
+        if visible:
+            # Android 35 can retain a shown Surface under the insets-animation
+            # leash even though its status/navigation bar window AND its exact
+            # provided inset are hidden. The first CI diagnostic captured
+            # isVisible=false, isReadyForDisplay()=false, source visible=false
+            # and an unobscured bitmap for both StatusBar and Taskbar.
+            # Do not exempt visible/transient bars or any other window.
+            inset = None
+            if re.search(r"\bmAttrs=\{[^\n]*\bty=STATUS_BAR\b", block):
+                inset = "statusBars"
+            elif re.search(r"\bmAttrs=\{[^\n]*\bty=NAVIGATION_BAR\b", block):
+                inset = "navigationBars"
+            if inset and "isVisible=false" in block and "isReadyForDisplay()=false" in block:
+                provider = re.search(r"InsetsFrameProvider: \{id=#([0-9a-fA-F]+),[^\n]*\btype=" +
+                                     inset + r"\b", block)
+                if provider:
+                    flags = re.findall(r"\bInsetsSource id=" + re.escape(provider.group(1)) +
+                                       r" type=" + inset + r"\b[^\r\n]*\bvisible=(true|false)", windows)
+                    if flags and all(flag == "false" for flag in flags):
+                        continue
+            return False, "shown window above Probe: " + window.group(1)
+    return False, "focused Probe absent from the display window list"
+
+
+def stable_guest_snapshot(w, h, label):
+    """Independent environment gate: boot animation over, no covering window,
+    and three consecutive *identical* Android screenshots. Do NOT compare the
+    expected test image while waiting; a stable wrong image is a real failure.
+    Invalid raw screenshot headers/lengths also fail immediately.
+    """
+    deadline = time.monotonic() + 90
+    previous = None
+    stable = 0
+    attempts = 0
+    last_windows = ""
+    last_frame = None
+    reason = "boot/focus precondition has not been checked"
+    while time.monotonic() < deadline:
+        attempts += 1
+        boot = adb("shell", "getprop", "sys.boot_completed").strip()
+        animation = adb("shell", "getprop", "init.svc.bootanim").strip()
+        animation_exit = adb("shell", "getprop", "service.bootanim.exit").strip()
+        last_windows = adb("shell", "dumpsys", "window").decode(errors="replace")
+        clear, focus = focused_clear_window(last_windows)
+        if boot != b"1" or not (animation == b"stopped" or (not animation and animation_exit == b"1")):
+            reason = f"boot/animation not ready: boot={boot!r}, animation={animation!r}, exit={animation_exit!r}"
+            stable, previous = 0, None
+        elif not clear:
+            reason = focus
+            stable, previous = 0, None
+        else:
+            last_frame = get_guest_frame(w, h)
+            stable = stable+1 if previous == last_frame else 1
+            previous = last_frame
+            reason = f"consecutive identical frames={stable}/3"
+            if stable == 3:
+                # The exact final screenshot must still be surrounded by the
+                # same focused unoccluded Activity, not a window transition.
+                last_windows = adb("shell", "dumpsys", "window").decode(errors="replace")
+                clear, focus = focused_clear_window(last_windows)
+                if clear:
+                    record("guest-frame-stable", capture_label=label, width=w, height=h,
+                           focus=focus, boot_animation=animation.decode(),
+                           identical_frames=3, attempts=attempts,
+                           guest_rgba_sha256=hashlib.sha256(last_frame).hexdigest())
+                    return last_frame, last_windows
+                reason = focus
+                stable, previous = 0, None
+        if attempts == 1 or attempts % 5 == 0:
+            log(f"{label}: environment precondition: {reason}")
+        time.sleep(0.25)
+    (OUT / f"{label}-unstable-windows.txt").write_text(last_windows)
+    if last_frame is not None:
+        save_rgba_png(OUT / f"{label}-unstable-last.png", last_frame, w, h)
+    raise EnvironmentNotReady(f"environment not ready: {label}: {reason}; attempts={attempts}")
+
+
+def require_guest_pattern(w, h, expected, label):
+    actual, windows = stable_guest_snapshot(w, h, label)
+    if actual != expected:
+        # Keep the *actual compared* image, not just another screenshot later.
+        save_rgba_png(OUT / f"{label}-stable-actual.png", actual, w, h)
+        save_rgba_png(OUT / f"{label}-expected.png", expected, w, h)
+        (OUT / f"{label}-stable-windows.txt").write_text(windows)
+        raise OracleFailure(f"{label}: stable guest bitmap differs from intended pattern")
+
+
 class Guest:
     def __init__(self):
         self.token = 0
@@ -417,12 +574,62 @@ def from_natural(physical, w, h, rotation):
     return bytes(out)
 
 
+def direct_capture(lib, handle, fmt, flag, w, h):
+    """Compare the public ABI against the stock producer's packed BGRA bytes.
+
+    Match frame number AND timestamp before/after each read. A changed
+    publication is synchronization, not a retry of a bad value; once aligned,
+    a value mismatch fails immediately. The legacy counter cannot detect
+    every mid-write tear, so this is deliberately on a static chart.
+    """
+    attempts = 0
+    size = w*h*4
+    with SHM_PATH.open("rb", buffering=0) as mapping:
+        fd = mapping.fileno()
+        check(os.fstat(fd).st_size >= 24+size, "producer mapping too short")
+
+        def aligned():
+            nonlocal attempts
+            attempts += 1
+            header = os.pread(fd, 24, 0)
+            check(len(header) == 24, "producer header too short")
+            fw, fh, fps, frame, stamp = struct.unpack("<IIIIQ", header)
+            check((fw, fh) == (w, h) and stamp > 0 and not fps & 0x80000000,
+                  f"unexpected producer header {fw}x{fh} fps={fps} frame={frame} ts={stamp}")
+            bgra = os.pread(fd, size, 24)
+            check(len(bgra) == size, "producer pixels too short")
+            if os.pread(fd, 24, 0) != header:
+                return None
+            result = lib.capture(handle, fmt, flag, w, h, transient=True)
+            if result is None:
+                return None
+            info, actual = result
+            if (info.frame_number, info.timestamp_us) != (frame, stamp):
+                return None
+            if os.pread(fd, 24, 0) != header:
+                return None
+            # This independent reorder starts from POSIX producer BGRA, not
+            # from an output previously returned by the library.
+            rgba = formatted(bgra, BGRA, False, w, h)
+            wanted = formatted(rgba, fmt, bool(flag), w, h)
+            if actual != wanted:
+                first = next((i for i, (a, b) in enumerate(zip(actual, wanted)) if a != b), None)
+                name = f"direct-failure-{w}x{h}-{frame}-{fmt}-{flag}"
+                (OUT / f"{name}-producer.bgra").write_bytes(bgra)
+                (OUT / f"{name}-actual.bin").write_bytes(actual)
+                raise OracleFailure(f"direct producer conversion mismatch fmt={fmt} flags={flag} "
+                                    f"frame={frame} byte={first}")
+            return info, actual, rgba
+
+        info, actual, rgba = poll(aligned, 15, "could not align direct producer and capture publication")
+    return info, actual, rgba, attempts
+
+
 def static_capture(lib, guest, phase=0, landscape=False, geometry=None):
     w, h = geometry or guest.show(phase=phase, landscape=landscape)
     rgba = pattern(w, h, phase)
-    # Independent guest API validates the app actually displayed the intended pixels.
-    # Wait for the first freshly drawn frame, then compare exactly; no guessed color tolerance.
-    poll(lambda: True if get_guest_frame(w, h) == rgba else None, 15, "guest bitmap differs from intended pattern")
+    # Only the environment gate may wait; judge the stable guest image once.
+    require_guest_pattern(w, h, rgba, f"static-{guest.token}")
     handle = lib.open()
     try:
         layout = capture_layout(lib, handle)
@@ -437,14 +644,11 @@ def static_capture(lib, guest, phase=0, landscape=False, geometry=None):
             physical_ref = to_natural(rgba, w, h, rotation)
         else:
             raise OracleFailure(f"unexpected shared geometry {fw}x{fh} for guest {w}x{h} rotation={guest.rotation}")
-        _, shared = wait_frame(lib, handle, fw, fh, (physical_ref,))
-        normalized = from_natural(shared,w,h,rotation) if rotation else shared
         frames = []
         pixel_errors = []
-        conversion_errors = []
-        source_error = pixel_error(normalized, rgba, RGBA, False, w, h)
-        if source_error is None:
-            pixel_diagnostics(normalized, rgba, w, h)
+        direct_attempts = []
+        shared = None
+        source_error = None
         for fmt in (BGRA, BGR, RGBA):
             for flag in (0, BOTTOM_UP):
                 probe = FrameInfo(C.sizeof(FrameInfo))
@@ -452,24 +656,23 @@ def static_capture(lib, guest, phase=0, landscape=False, geometry=None):
                 bpp = 3 if fmt == BGR else 4
                 check(rc == OK and (probe.width, probe.height, probe.stride, probe.format) == (fw, fh, fw*bpp, fmt),
                       f"size probe failed rc={rc}")
-                info, actual = lib.capture(handle, fmt, flag, fw, fh)
-                expected = formatted(physical_ref, fmt, bool(flag), fw, fh)
-                # Exact same shared producer bytes must be rearranged, irrespective
-                # of the renderer's own quantization. Compare the app oracle separately.
-                converted = formatted(shared, fmt, bool(flag), fw, fh)
-                if actual != converted:
-                    conversion_errors.append(f"{fmt}/{flag}")
-                # For a natural-orientation buffer the independent logical
-                # reference was checked through its fixed inverse rotation.
-                # All returned formats must still be exact conversions of it.
-                pixel_errors.append((source_error if actual == converted else None) if rotation
-                                    else pixel_error(actual, expected, fmt, bool(flag), fw, fh))
+                info, actual, producer, attempts = direct_capture(lib, handle, fmt, flag, fw, fh)
+                direct_attempts.append(attempts)
+                logical_producer = from_natural(producer,w,h,rotation) if rotation else producer
+                error = pixel_error(logical_producer, rgba, RGBA, False, w, h)
+                if error is None:
+                    pixel_diagnostics(logical_producer, rgba, w, h)
+                    save_rgba_png(OUT / f"static-{guest.token}-producer-mismatch.png", logical_producer, w, h)
+                    raise OracleFailure("shared frame generation differed from guest pattern beyond strictly bounded gradient error")
+                if shared is None:
+                    shared, source_error = producer, error
+                pixel_errors.append(error)
                 frames.append(info.frame_number)
         record("static-six-formats", width=w, height=h, phase=phase, landscape=landscape,
                comparisons=6, pixels_each=w*h, gradient_channel_errors=pixel_errors, frames=frames,
                shared_geometry=[fw,fh], logical_to_natural_rotation=rotation, android_rotation=guest.rotation,
-               exact_conversion_failures=conversion_errors, shared_reference_error=source_error)
-        check(not conversion_errors, f"shared bytes conversion mismatch: {conversion_errors}")
+               direct_shared_compares=6, direct_alignment_attempts=direct_attempts,
+               exact_conversion_failures=[], shared_reference_error=source_error)
         check(source_error is not None and all(e is not None for e in pixel_errors),
               "shared readback differed from guest pattern beyond strictly bounded gradient error")
         if MUTATE and not REDS:
@@ -503,12 +706,11 @@ def boundary_probe(lib, guest, phase):
     """
     w, h = guest.show(phase=phase, boundary=True)
     reference = pattern(w, h, phase, True)
-    poll(lambda: True if get_guest_frame(w, h) == reference else None, 15,
-         "boundary chart guest bitmap differs from intended pattern")
+    require_guest_pattern(w, h, reference, f"boundary-{guest.token}")
     handle = lib.open()
     try:
         capture_layout(lib, handle, w, h)
-        info, actual = wait_frame(lib, handle, w, h, (reference,))
+        info, actual, _, direct_attempts = direct_capture(lib, handle, RGBA, 0, w, h)
         counts, largest = [0]*4, [0]*4
         columns = {}
         unexpected = []
@@ -527,7 +729,7 @@ def boundary_probe(lib, guest, phase):
         if actual != reference:
             pixel_diagnostics(actual, reference, w, h, boundary=True)
         record("stock-boundary-diagnostic", width=w, height=h, phase=phase, frame=info.frame_number,
-               guest_exact=True, shared_exact=actual == reference,
+               guest_exact=True, shared_exact=actual == reference, direct_alignment_attempts=direct_attempts,
                strict_gradient_oracle_pass=pixel_error(actual, reference, RGBA, False, w, h, boundary=True) is not None,
                different_channels=counts, max_channel_difference=largest, columns=columns,
                unexpected=unexpected)
@@ -792,8 +994,11 @@ def main():
         try:
             return fn()
         except OracleFailure as exc:
-            failures.append(name)
-            record("failed-" + name, error=str(exc))
+            failure = ("environment-not-ready-" if isinstance(exc, EnvironmentNotReady) else "failed-") + name
+            failures.append(failure)
+            record(failure, error=str(exc))
+            if emu is not None and emu.proc.poll() is None:
+                guest_failure_diagnostics(failure)
             return None
 
     try:
@@ -833,7 +1038,8 @@ def main():
             check(set(REDS) == {"pixels-row", "pixels-channel", "pixels-solid", "pixels-alpha",
                                 "pixels-gradient", "input", "lifecycle"}, f"missing mutant receipts: {REDS}")
             raise SystemExit("Deliberately failing CI after all seven wrong-result mutations were detected")
-        check(len(SAMPLES) >= 8, "missing scenario receipts")
+        check(sum(row["scenario"] != "guest-frame-stable" for row in SAMPLES) >= 8,
+              "missing scenario receipts")
         log("ALL E2E CHECKS PASSED (stock emulator, legacy frame counter)")
     finally:
         if emu:

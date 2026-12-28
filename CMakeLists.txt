@@ -53,6 +53,28 @@ target_include_directories(modavd_extras PUBLIC include PRIVATE src)
 target_compile_definitions(modavd_extras PRIVATE MODAVD_EXTRAS_BUILD MODAVD_EXTRAS_VERSION="${PROJECT_VERSION}")
 mx_link_system(modavd_extras)
 
+# CI-only test library, not installed or linked into the published targets.
+# Compile the actual keyboard fallback path at one explicitly measured point.
+option(MODAVD_EXTRAS_KEYBOARD_MEASURE "Build isolated keyboard pacing measurement library" OFF)
+if(MODAVD_EXTRAS_KEYBOARD_MEASURE)
+  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "Keyboard measurement requires the hosted Linux emulator runner")
+  endif()
+  set(MODAVD_MEASURE_KEYBOARD_CHUNK "4" CACHE STRING "Test characters per console command")
+  set(MODAVD_MEASURE_KEYBOARD_GAP_MS "4" CACHE STRING "Test gap in milliseconds")
+  if(NOT MODAVD_MEASURE_KEYBOARD_CHUNK MATCHES "^[124]$" OR
+     NOT MODAVD_MEASURE_KEYBOARD_GAP_MS MATCHES "^[1-9][0-9]?$")
+    message(FATAL_ERROR "Invalid keyboard measurement point")
+  endif()
+  add_library(modavd_extras_keyboard_measurement SHARED EXCLUDE_FROM_ALL ${MX_SOURCES})
+  target_include_directories(modavd_extras_keyboard_measurement PRIVATE include src)
+  target_compile_definitions(modavd_extras_keyboard_measurement PRIVATE MODAVD_EXTRAS_BUILD
+    MODAVD_EXTRAS_VERSION="${PROJECT_VERSION}" MX_KEYBOARD_MEASUREMENT
+    MX_MEASURE_KEYBOARD_CHUNK=${MODAVD_MEASURE_KEYBOARD_CHUNK}
+    MX_MEASURE_KEYBOARD_GAP_MS=${MODAVD_MEASURE_KEYBOARD_GAP_MS})
+  mx_link_system(modavd_extras_keyboard_measurement)
+endif()
+
 # The same code, linked statically into the MuMu-shaped shell and the tests.
 add_library(mx_core STATIC ${MX_SOURCES})
 target_include_directories(mx_core PUBLIC include src)
@@ -66,16 +88,14 @@ target_link_libraries(test_core PRIVATE mx_core)
 mx_link_system(test_core)
 add_test(NAME test_core COMMAND test_core)
 
-# On Windows the header-read rendezvous is compiled into this test executable
-# only; the shipping shared library and static core used by the shim omit it.
+# Observe the requested keyboard pacing only in this test executable. On
+# Windows the header-read rendezvous is also test-only; shipping targets omit both hooks.
+add_executable(test_input tests/test_input.c ${MX_SOURCES})
+target_include_directories(test_input PRIVATE include src)
+target_compile_definitions(test_input PRIVATE MODAVD_EXTRAS_STATIC
+  MODAVD_EXTRAS_VERSION="${PROJECT_VERSION}" MX_KEYBOARD_PACING_TEST_HOOK)
 if(WIN32)
-  add_executable(test_input tests/test_input.c ${MX_SOURCES})
-  target_include_directories(test_input PRIVATE include src)
-  target_compile_definitions(test_input PRIVATE MODAVD_EXTRAS_STATIC
-    MODAVD_EXTRAS_VERSION="${PROJECT_VERSION}" MX_HEADER_READ_TEST_HOOK)
-else()
-  add_executable(test_input tests/test_input.c)
-  target_link_libraries(test_input PRIVATE mx_core)
+  target_compile_definitions(test_input PRIVATE MX_HEADER_READ_TEST_HOOK)
 endif()
 mx_link_system(test_input)
 add_test(NAME test_input COMMAND test_input)
