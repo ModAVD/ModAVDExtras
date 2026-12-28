@@ -5,7 +5,10 @@ Evidence only: nothing here decides whether a run passes. A gap at the loss
 alone proves no stall, because the missing characters would have filled it
 (16 of them take about 130 ms at 8 ms each). So report the gap with that time
 taken off, and how late the guest app got each key after the guest kernel
-stamped it: that delay is what a reader that stopped reading looks like.
+stamped it. That delay only says the app got the key late. It is neither
+evidence that nobody read the kernel's queue nor a reason to accept a loss:
+four samples with every character delivered had delays of 217 to 1976 ms
+(runs 52218671581 and 52218673876).
 """
 import difflib
 import statistics

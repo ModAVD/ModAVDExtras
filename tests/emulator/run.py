@@ -27,6 +27,7 @@ SHM_PATH = Path(f"/dev/shm/videmulator{PORT}")
 # small, explicit margin only on the observed transition column and aprons.
 GRADIENT_LIMITS = {(480, 800): 1000, (800, 480): 0, (640, 960): 1024}
 MAX_LEGACY_TEARS = 2
+MAX_TEAR_TAIL = 6  # pixels, see classify_dynamic_frame()
 SAMPLES = []
 REDS = []
 
@@ -426,6 +427,13 @@ def stable_guest_snapshot(w, h, label):
     raise EnvironmentNotReady(f"environment not ready: {label}: {reason}; attempts={attempts}")
 
 
+def settle_for_touch(guest, w, h, phase=0):
+    """READY only means the first draw. Touches sent right after it were
+    recorded with the window up to 7.86 pixels below its final place, and one
+    at y=8 never arrived. Wait until the chart stands still where it belongs."""
+    require_guest_pattern(w, h, pattern(w, h, phase), f"touch-{guest.token}")
+
+
 def require_guest_pattern(w, h, expected, label):
     actual, windows = stable_guest_snapshot(w, h, label)
     if actual != expected:
@@ -789,11 +797,15 @@ def classify_dynamic_frame(pixels, patterns, w, h):
     """Recognize only a whole known frame or one top/bottom legacy tear.
 
     Non-boundary charts have an exact, constant blue byte unique to each
-    phase. There must be a single contiguous phase span, or exactly two
-    contiguous spans in row-major order (the boundary can cross one row).
-    No vertical split, disjoint rows, or stray other-phase pixels qualify.
+    phase. In row-major order a tear is the upper phase, then the lower phase
+    (the boundary can cross one row). Its last 1 to 6 pixels may be the upper
+    phase again: run 52166760885 returned frame 457 (480x800) changing phase
+    at row 520, column 72, with the final 6 pixels back in the upper phase.
+    Nothing else qualifies: no longer tail, no such pixels elsewhere, and no
+    frame whose lower phase is only those last few pixels.
     Check ALL channels against the corresponding composite using the
     unchanged strict pixel oracle and global error cap.
+    Returns top phase, bottom phase, first bottom pixel, tail length, error.
     """
     check(len(pixels) == w*h*4, "dynamic capture has the wrong length")
     phase_blues = [bytes([p[2]]) for p in patterns]
@@ -804,21 +816,64 @@ def classify_dynamic_frame(pixels, patterns, w, h):
     top = phase_blues.index(blue[:1])
     other = 1-top
     split = blue.find(phase_blues[other])
+    tail = 0
     if split < 0:
         bottom, split, expected = top, None, patterns[top]
         check(blue == phase_blues[top]*(w*h), "dynamic frame has unknown blue values")
     else:
         bottom = other
-        check(blue == phase_blues[top]*split + phase_blues[bottom]*(w*h-split),
+        tail = len(blue) - len(blue.rstrip(phase_blues[top]))
+        check(tail <= MAX_TEAR_TAIL, f"dynamic capture ends with {tail} pixels of the upper phase")
+        lower = w*h-split-tail
+        check(blue == phase_blues[top]*split + phase_blues[bottom]*lower + phase_blues[top]*tail,
               "dynamic capture has multiple phase boundaries or unknown blue values")
-        cut = split*4
-        expected = patterns[top][:cut] + patterns[bottom][cut:]
+        check(lower > MAX_TEAR_TAIL, f"only {lower} pixels of the other phase, not a top/bottom tear")
+        cut, end = split*4, (w*h-tail)*4
+        expected = patterns[top][:cut] + patterns[bottom][cut:end] + patterns[top][end:]
     error = assert_pixels(pixels, expected, RGBA, False, w, h, "dynamic frame")
-    return top, bottom, split, error
+    return top, bottom, split, tail, error
+
+
+def check_tear_examples(patterns, w, h):
+    """The classifier on made-up frames: what it must and must not accept."""
+    a, b = patterns
+    half, row = (h//2)*w*4, w*4
+    inside = half + (w//3)*4
+    torn = a[:half] + b[half:]
+    tail = MAX_TEAR_TAIL*4
+    accepted = (("half and half", torn, (0, 1, half//4, 0)),
+                ("reversed halves", b[:half] + a[half:], (1, 0, half//4, 0)),
+                ("boundary inside a row", a[:inside] + b[inside:], (0, 1, inside//4, 0)),
+                ("six-pixel tail", torn[:-tail] + a[-tail:], (0, 1, half//4, MAX_TEAR_TAIL)))
+    for name, frame, want in accepted:
+        got = classify_dynamic_frame(frame, patterns, w, h)
+        check(got == (*want, (0, 0)), f"legacy tear oracle misread {name}: {got}")
+    quarter = (h//4)*row
+    column = (w//2)*4
+    damaged = bytearray(torn)
+    damaged[3] = 254
+    wrong_red = bytearray(torn[:-tail] + a[-tail:])
+    wrong_red[-tail] ^= 2
+    rejected = (("two horizontal splits", a[:quarter] + b[quarter:half] + a[half:]),
+                ("vertical split", b"".join(a[y*row:y*row+column] + b[y*row+column:(y+1)*row] for y in range(h))),
+                ("bad alpha", bytes(damaged)),
+                ("seven-pixel tail", torn[:-tail-4] + a[-tail-4:]),
+                ("tail before the end", torn[:-tail-4] + a[-tail-4:-4] + b[-4:]),
+                ("tail of a third color", torn[:-tail] + bytes((1, 2, 3, 255))*MAX_TEAR_TAIL),
+                ("tail with a wrong red value", bytes(wrong_red)),
+                ("tail without a boundary", a[:-tail] + b[-tail:]))
+    for name, frame in rejected:
+        try:
+            classify_dynamic_frame(frame, patterns, w, h)
+        except OracleFailure as exc:
+            log(f"legacy tear oracle rejected {name}: {exc}")
+        else:
+            raise OracleFailure(f"legacy tear oracle accepted {name}")
+    return [row[0] for row in accepted], [row[0] for row in rejected]
 
 
 def identify_phase(pixels, patterns, w, h):
-    top, _, split, error = classify_dynamic_frame(pixels, patterns, w, h)
+    top, _, split, _, error = classify_dynamic_frame(pixels, patterns, w, h)
     check(split is None, "legacy tear is not one complete frame")
     return top, error
 
@@ -871,7 +926,7 @@ def dynamic_capture(lib, guest):
     def observe(info, pixels, measured):
         nonlocal tears, last_number, last_whole
         try:
-            top, bottom, split, error = classify_dynamic_frame(pixels, patterns, w, h)
+            top, bottom, split, tail, error = classify_dynamic_frame(pixels, patterns, w, h)
             if last_number is not None:
                 # The stock counter is still required to be monotonic, even
                 # for a recognized tear. Only complete frames enter the
@@ -885,6 +940,7 @@ def dynamic_capture(lib, guest):
                 record("legacy-frame-tear", frame=info.frame_number, timestamp=info.timestamp_us,
                        width=w, height=h, top_phase=top, bottom_phase=bottom,
                        split_row=split//w, split_column=split%w, split_pixel=split,
+                       tail_pixels=tail,
                        changed_gradient_channels=error[0], gradient_error=error[1],
                        count=tears, limit=MAX_LEGACY_TEARS, raw=name)
                 check(tears <= MAX_LEGACY_TEARS, "more than two legacy tears in one dynamic round")
@@ -911,39 +967,11 @@ def dynamic_capture(lib, guest):
         initial, initial_pixels = wait_frame(lib, handle, w, h, (*patterns, torn, reversed_torn))
         observe(initial, initial_pixels, False)
         if MUTATE:
-            # One exact horizontal split must be recognized, but never
-            # counted as a complete frame. Reject a second boundary, a
-            # vertical split, and a wrong channel even on a qualifying tear.
-            check(classify_dynamic_frame(torn, patterns, w, h) == (0, 1, (h//2)*w, (0, 0)),
-                  "two-phase half-frame was not recognized as a single tear")
-            check(classify_dynamic_frame(reversed_torn, patterns, w, h) == (1, 0, (h//2)*w, (0, 0)),
-                  "reverse half-frame was not recognized as a single tear")
-            mid_row = (h//2)*w + w//3
-            mid_row_tear = patterns[0][:mid_row*4] + patterns[1][mid_row*4:]
-            check(classify_dynamic_frame(mid_row_tear, patterns, w, h) == (0, 1, mid_row, (0, 0)),
-                  "one tear crossing a single row was not recognized")
+            # A tear must be recognized, but never counted as a complete frame.
+            accepted, rejected = check_tear_examples(patterns, w, h)
             mutation_check("torn-frame", lambda: identify_phase(torn, patterns, w, h),
                            expected_error="legacy tear is not one complete frame")
-            quarter = (h//4)*w*4
-            two_splits = patterns[0][:quarter] + patterns[1][quarter:split] + patterns[0][split:]
-            half_row = (w//2)*4
-            vertical = b"".join(patterns[0][y*w*4:y*w*4+half_row] +
-                                patterns[1][y*w*4+half_row:(y+1)*w*4] for y in range(h))
-            damaged = bytearray(torn)
-            damaged[3] = 254
-            stray = torn[:-24] + patterns[0][-24:]
-            for name, invalid in (("two horizontal splits", two_splits), ("vertical split", vertical),
-                                  ("secondary six-pixel span", stray),
-                                  ("bad alpha in split frame", bytes(damaged))):
-                try:
-                    classify_dynamic_frame(invalid, patterns, w, h)
-                except OracleFailure:
-                    log(f"legacy tear oracle rejected {name}")
-                else:
-                    raise OracleFailure(f"legacy tear oracle accepted {name}")
-            record("legacy-tear-mutant", recognized=True, split_row=h//2,
-                   both_orientations=True, single_row_split=True, accepted_as_whole=False,
-                   rejected=["two horizontal splits", "vertical split", "secondary six-pixel span", "bad alpha"])
+            record("legacy-tear-mutant", accepted_as_whole=False, recognized=accepted, rejected=rejected)
             phase = last_whole[1] if last_whole is not None else 0
             mutation_check("frame-number", lambda: check_frame_number(
                 initial.frame_number, (initial.frame_number-1) & 0xffffffff, phase, phase))
@@ -990,11 +1018,18 @@ def next_event(guest, kind, cursor, predicate, label):
                 cursor[0] = i + 1
                 return event
         return None
-    return poll(find, 5, "guest never received " + label)
+    try:
+        return poll(find, 5, "guest never received " + label)
+    except OracleFailure:
+        if kind == "T":
+            # Before the caller closes the handle, which lifts its contacts.
+            guest_failure_diagnostics(f"no-touch-{guest.token}-" + label.replace(" ", "-"))
+        raise
 
 
 def input_check(lib, guest):
     w, h = guest.show()
+    settle_for_touch(guest, w, h)
     handle = lib.open()
     touch_cursor, key_cursor = [0], [0]
     slots = {}
@@ -1105,6 +1140,7 @@ def input_check(lib, guest):
 def edge_check(lib, guest, index):
     # Independent points so a system-gesture failure cannot mask the rest.
     w, h = guest.show()
+    settle_for_touch(guest, w, h)
     margin = 8
     points = ((margin, margin), (w-1-margin, margin),
               (margin, h-1-margin), (w-1-margin, h-1-margin),
@@ -1218,7 +1254,7 @@ class HeldHandle:
         try:
             self.mapping = SHM_PATH.open("rb", buffering=0)
             self.identity = self.mapping_identity(self.mapping)
-            self.tap(guest, "held-before-exit")
+            self.tap(guest, "held-before-exit", 1)
             capture_layout(lib, self.handle, w, h)
             wait_frame(lib, self.handle, w, h, (pattern(w, h, 1),))
         except BaseException:
@@ -1230,7 +1266,8 @@ class HeldHandle:
         stat = os.fstat(file.fileno())
         return (stat.st_dev, stat.st_ino)
 
-    def tap(self, guest, label):
+    def tap(self, guest, label, phase):
+        settle_for_touch(guest, self.w, self.h, phase)
         x, y = self.w//2, self.h//2
         cursor = [len(guest.events("T"))]
         check(self.lib.touch_down_(self.handle, 0, 0, x, y, 512) == OK, f"{label}: down failed")
@@ -1261,7 +1298,7 @@ class HeldHandle:
 
     def restarted(self, guest):
         check(self.dead is not None, "held-handle shutdown evidence missing")
-        self.tap(guest, "held-after-restart")
+        self.tap(guest, "held-after-restart", 0)
         # The named producer may reuse the same POSIX inode or replace it.
         # Only the latter makes the original mmap stale; don't claim Windows
         # reattachment semantics for this Linux test.
@@ -1318,6 +1355,8 @@ class Emulator:
         try:
             poll(booted, 420, "Android boot timeout")
             adb("shell", "settings", "put", "secure", "immersive_mode_confirmations", "confirmed")
+            for name in ("window_animation_scale", "transition_animation_scale", "animator_duration_scale"):
+                adb("shell", "settings", "put", "global", name, "0")
             adb("shell", "wm", "dismiss-keyguard")
             adb("shell", "input", "keyevent", "82")
             adb("install", "-r", str(OUT / "probe.apk"))
