@@ -144,23 +144,52 @@ def measure_one(lib, handle, guest, completion, sample, length):
     start = time.monotonic()
     rc = lib.input_text_(handle, expected.encode("ascii"))
     api_ms = (time.monotonic() - start)*1000
-    # Wait only for already-sent key events to reach the guest. Keep the
-    # complete actual receipt after 2 seconds if bytes are absent; never
-    # transmit a missing character again or add a delay inside a send.
-    deadline = time.monotonic() + 2.0
-    while True:
+    # Wait only for already-sent key events after the API returns, never
+    # resend or alter library pacing. Use the same 12-second observation
+    # budget as text_check for the long payload: one CI receipt reached
+    # 460 correct characters at the old 2s limit and emitted DONE before
+    # the next reset, but we did not obtain its final text. Keep the short
+    # observation budget and the independent 100-character 1s limit.
+    budget = 12.0 if length == 512 else 2.0
+    deadline = time.monotonic() + budget
+    snapshots = []
+    first_wrong = None
+    previous_text = ""
+
+    def snapshot():
+        nonlocal first_wrong, previous_text
         row = guest.receipt("snapshot", sample)
-        exact = row["text"] == expected and row["pressed"] == 0 and row["anomalies"] == 0
-        if exact or time.monotonic() >= deadline:
+        now = round((time.monotonic()-start)*1000, 3)
+        snapshots.append({"observed_ms": now, "length": len(row["text"]),
+                          "last_key_ms": round(row["last_key_ns"]/1e6, 3),
+                          "downs": row["downs"], "ups": row["ups"],
+                          "pressed": row["pressed"], "anomalies": row["anomalies"]})
+        if first_wrong is None and (not expected.startswith(row["text"])
+                                    or not row["text"].startswith(previous_text)
+                                    or row["anomalies"]):
+            # Latch a value failure immediately; subsequent draining to
+            # avoid contaminating the next sample can never make it pass.
+            first_wrong = {"observed_ms": now, "text": row["text"],
+                           "anomalies": row["anomalies"], "pressed": row["pressed"],
+                           "previous_text": previous_text}
+        previous_text = row["text"]
+        return row
+
+    while True:
+        row = snapshot()
+        complete = len(row["text"]) >= length and row["pressed"] == 0
+        observation_expired = not complete and time.monotonic() >= deadline
+        if complete or observation_expired:
             break
         time.sleep(0.08)
     arrival_ms = (time.monotonic()-start)*1000
-    if exact:
+    if complete:
         # Check for extra late events without extending the measured send.
         time.sleep(0.2)
-        row = guest.receipt("snapshot", sample)
-        exact = row["text"] == expected and row["pressed"] == 0 and row["anomalies"] == 0
+        row = snapshot()
     actual = row["text"]
+    exact = (first_wrong is None and actual == expected and row["pressed"] == 0
+             and row["anomalies"] == 0)
     cpu, load_valid = load_status(row, guest.loaded)
     observed = completion.done(guest.token, sample)
     if length == 100 and exact:
@@ -176,9 +205,12 @@ def measure_one(lib, handle, guest, completion, sample, length):
         "done_observed_ms":done_ms,
         "arrival_ms":round(arrival_ms,3), "guest_last_key_ms":round(row["last_key_ns"]/1e6,3),
         "worker_cores":[round(n,3) for n in cpu], "processors":row["processors"], "load_valid":load_valid,
+        "observation_budget_ms":int(budget*1000), "observation_expired":observation_expired,
+        "final_observation_ms":snapshots[-1]["observed_ms"], "snapshots":snapshots,
+        "first_wrong_receipt":first_wrong, "expected":expected, "actual":actual,
     }
     if not result["exact"]:
-        result.update(expected=expected, actual=actual, differences=differences(expected, actual))
+        result["differences"] = differences(expected, actual)
     RECEIPTS.append(result)
     log(json.dumps(result, sort_keys=True))
     (OUT / "pacing-receipts.json").write_text(json.dumps(RECEIPTS, indent=2)+"\n")
