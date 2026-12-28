@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import unittest
 
-from keyboard_timing import exact_failure, key_events, known_buffer_loss, timing_summary
+from keyboard_timing import exact_failure, key_events, known_buffer_loss, load_environment_failures, timing_summary
 
 TEXT = "".join(f"{n:03d}/" for n in range(32))
 
@@ -86,6 +86,7 @@ class KnownBufferLoss(unittest.TestCase):
         found = self.known(*self.real())
         self.assertEqual((found["expected_at"], found["missing"], found["events"]), (68, "017@018Q019@0", 64))
         self.assertEqual((found["kernel_gap_ms"], found["kernel_gap_beyond_missing_ms"]), (114, 2))
+        self.assertEqual(found["missing_downs"], 16)
 
     def test_only_at_the_shipping_pace(self):
         for mode in ("old-gap", "measure"):
@@ -98,7 +99,16 @@ class KnownBufferLoss(unittest.TestCase):
             key_events("\u00e9")
 
     def test_sixteen_plain_characters(self):
-        self.assertEqual(self.known(*sample(range(41, 57)))["events"], 64)
+        found = self.known(*sample(range(41, 57)))
+        self.assertEqual((found["events"], found["missing_downs"]), (64, 16))
+
+    def test_balanced_key_counts_must_also_be_missing_sixteen(self):
+        # Correct missing text/times, but 15 or 17 missing presses rather
+        # than 16. Even balanced down and up counts must not register it.
+        for row, events in (sample(range(41, 57)), self.real()):
+            for delta in (-1, 1):
+                changed = {**row, "downs": row["downs"]+delta, "ups": row["ups"]+delta}
+                self.assertIsNone(self.known(changed, events), delta)
 
     def test_other_sizes(self):
         # Every key is a multiple of four events, so 60 and 68 are the nearest
@@ -138,6 +148,19 @@ class KnownBufferLoss(unittest.TestCase):
         self.assertIn("2 known", exact_failure([lost, fine, {**lost, "loaded": True, "length": 100}]))
         self.assertIn("lost or corrupted", exact_failure([fine, unknown]))
         self.assertIn("lost or corrupted", exact_failure([lost, unknown]))
+
+
+class LoadEnvironment(unittest.TestCase):
+    def test_invalid_load_does_not_hide_the_text_outcome(self):
+        row = {"sample": 0, "length": 512, "loaded": True, "processors": 2,
+               "worker_cores": [0.59, 0.6], "load_valid": False, "text_exact": False,
+               "actual_length": 496}
+        good = {**row, "sample": 1, "worker_cores": [0.65, 0.65], "load_valid": True}
+        invalid = load_environment_failures([row, good])
+        self.assertEqual(invalid, [{k: row[k] for k in (
+            "sample", "length", "loaded", "processors", "worker_cores", "text_exact", "actual_length")}])
+        self.assertFalse(invalid[0]["text_exact"])
+        self.assertEqual(invalid[0]["actual_length"], 496)
 
 
 if __name__ == "__main__":

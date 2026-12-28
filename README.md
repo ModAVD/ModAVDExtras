@@ -41,7 +41,7 @@
 |---|---|---|
 | Windows x64 | `modavd_extras.dll`、兼容外壳 `external_renderer_ipc.dll` | 随 ModAVD 整包提供，MAA 和 MaaFramework 直接使用 |
 | macOS arm64 | `libmodavd_extras.dylib` | 可选构建，有的版本不带；在官方 Android Emulator 上实测过截图 |
-| Linux x64 | `libmodavd_extras.so` | 只在 CI 上编译和跑单元测试 |
+| Linux x64 | `libmodavd_extras.so` | CI 构建、单元测试及官方 Android Emulator 端到端测试 |
 
 ## 接口
 

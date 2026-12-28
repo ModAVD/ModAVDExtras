@@ -16,8 +16,8 @@ import time
 
 # -I deliberately isolates the interpreter; import our checked-in harness.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from keyboard_timing import differences, exact_failure, known_buffer_loss, timing_summary
-from run import APP, OUT, OK, SERIAL, Emulator, Library, adb, check, log, poll
+from keyboard_timing import differences, exact_failure, known_buffer_loss, load_environment_failures, timing_summary
+from run import APP, OUT, OK, SERIAL, Emulator, EnvironmentNotReady, Library, adb, check, log, poll
 
 ACTION = APP + ".KEYBOARD_MEASURE"
 RECEIPTS = []
@@ -76,26 +76,33 @@ class KeyboardGuest:
         self.token = f"pacing-{time.monotonic_ns()}"
         self.request_id = 0
         self.loaded = loaded
+        self.warmup_attempts = warmup_attempts
         adb("shell", "am", "start", "-S", "-W", "-n", APP + "/.KeyboardProbe",
             "--es", "token", self.token, "--ez", "load", str(loaded).lower())
         poll(lambda: True if self.token + " READY" in self.lines() else None,
              20, "keyboard measurement Activity never focused")
-        # Verify the same predeclared two-worker utilization threshold before
-        # measurement begins, instead of assuming one second is enough for the
-        # freshly launched Activity and guest scheduling to settle.
-        # This neither sends text nor discards any measured sample.
         if loaded:
-            consecutive = 0
-            for attempt in range(warmup_attempts):
-                self.receipt("reset", -1)
-                time.sleep(1)
-                row = self.receipt("snapshot", -1)
-                cpu, valid = load_status(row, True)
-                log(f"load warmup {attempt}: worker_cores={cpu}, valid={valid}")
-                consecutive = consecutive + 1 if valid else 0
-                if consecutive == 2:
-                    break
-            check(consecutive == 2, "two busy workers did not reach stable measured load")
+            self.wait_for_load("warmup")
+
+    def wait_for_load(self, stage):
+        # Before the first real send, re-establish two consecutive valid
+        # intervals after the library handle is open, as warmup alone can go
+        # stale. These are sample -1 preconditions, not retries of payloads.
+        # A low interval resets the consecutive count; never lower the gate.
+        consecutive = 0
+        cpu = []
+        for attempt in range(self.warmup_attempts):
+            self.receipt("reset", -1)
+            time.sleep(1)
+            row = self.receipt("snapshot", -1)
+            cpu, valid = load_status(row, True)
+            log(f"load {stage} {attempt}: worker_cores={cpu}, valid={valid}")
+            consecutive = consecutive + 1 if valid else 0
+            if consecutive == 2:
+                return
+        raise EnvironmentNotReady(
+            f"environment-not-ready-load: {stage}: two busy workers did not reach stable measured load; "
+            f"last worker_cores={cpu}, required each >=0.25 and total >=1.2")
 
     @staticmethod
     def lines():
@@ -212,7 +219,8 @@ def measure_one(lib, handle, guest, completion, sample, length, mode, gap_ms):
         "pressed":row["pressed"], "anomalies":row["anomalies"], "api_ms":round(api_ms,3),
         "done_observed_ms":done_ms,
         "arrival_ms":round(arrival_ms,3), "guest_last_key_ms":round(row["last_key_ns"]/1e6,3),
-        "worker_cores":[round(n,3) for n in cpu], "processors":row["processors"], "load_valid":load_valid,
+        "worker_cores":cpu, "processors":row["processors"], "load_valid":load_valid,
+        "worker_cpu_ns":row["worker_cpu_ns"], "load_wall_ns":row["wall_ns"],
         "observation_budget_ms":int(budget*1000), "observation_expired":observation_expired,
         "final_observation_ms":snapshots[-1]["observed_ms"], "snapshots":snapshots,
         "first_wrong_receipt":first_wrong, "expected":expected, "actual":actual,
@@ -227,7 +235,9 @@ def measure_one(lib, handle, guest, completion, sample, length, mode, gap_ms):
                     "arrival_us":arrival_us, "event_ms":event_ms})
     (OUT / "pacing-timing.json").write_text(json.dumps(TIMINGS)+"\n")
     result["timing"] = timing_summary(expected, actual, arrival_us, event_ms)
-    known = None if result["exact"] else known_buffer_loss(mode, result, event_ms, gap_ms)
+    # An underloaded sample remains in the receipts, including any wrong
+    # text, but does not establish a registered loss in the required load.
+    known = None if result["exact"] or not load_valid else known_buffer_loss(mode, result, event_ms, gap_ms)
     result["known_guest_buffer_loss"] = known
     if known:
         line = "known-guest-buffer-loss " + json.dumps(known, sort_keys=True)
@@ -253,6 +263,7 @@ def summarize(rows, loaded, length):
         "arrival_ms_max":max(r["arrival_ms"] for r in rows),
         "done_observed_ms_max":max((r["done_observed_ms"] for r in rows if r["done_observed_ms"] is not None), default=None),
         "valid_load_samples":sum(r["load_valid"] for r in rows),
+        "environment_load_failures":load_environment_failures(rows),
         "min_worker_cores":min(sum(r["worker_cores"]) for r in rows),
     }
     log("PACING SUMMARY " + json.dumps(result, sort_keys=True))
@@ -288,6 +299,8 @@ def main():
             guest = KeyboardGuest(loaded, warmup_attempts=80 if args.mode == "old-gap" else 20)
             handle = lib.open()
             try:
+                if loaded:
+                    guest.wait_for_load("before-first-send")
                 rows = [measure_one(lib, handle, guest, completion, sample, 512, args.mode, args.gap)
                         for sample in range(20)]
                 summaries.append(summarize(rows, loaded, 512))
@@ -307,21 +320,36 @@ def main():
         emu.cleanup()
     summary = {"chunk":args.chunk, "gap_ms":args.gap, "mode":args.mode, "groups":summaries}
     (OUT / "pacing-summary.json").write_text(json.dumps(summary, indent=2)+"\n")
+    invalid_load = load_environment_failures(RECEIPTS)
+    load_error = None
+    if invalid_load:
+        load_error = f"environment-not-ready-load: {len(invalid_load)} samples did not meet the requested CPU load"
+        line = load_error + " " + json.dumps(invalid_load, sort_keys=True)
+        log(line)
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as step_summary:
+            step_summary.write(f"- `{line}`\n")
     if args.mode == "old-gap":
         # One genuine wrong guest receipt with a valid idle OR loaded sample
         # disproves the old pacing. Keep the actual counts for both conditions;
         # do not count a load-precondition failure as the expected negative.
-        check(any(g["valid_load_loss_samples"] > 0 for g in summaries),
-              "old-gap negative control did not reproduce loss in a valid sample")
+        reproduced = any(g["valid_load_loss_samples"] > 0 for g in summaries)
+        if not reproduced and load_error:
+            raise EnvironmentNotReady(load_error + "; no valid sample reproduced loss")
+        check(reproduced, "old-gap negative control did not reproduce loss in a valid sample")
         raise SystemExit("EXPECTED NEGATIVE: old 4 ms pacing returned OK with wrong guest text in a valid sample")
-    check(all(group["samples"] == group["valid_load_samples"] for group in summaries),
-          "measurement did not establish the requested idle or two-CPU loaded condition")
     if args.mode == "require-exact":
         check({(g["loaded"], g["length"], g["samples"]) for g in summaries} ==
               {(False, 512, 20), (True, 512, 20), (False, 100, 3), (True, 100, 3)},
               "strict regression missing required 512- or 100-character group")
-        failure = exact_failure(RECEIPTS)
-        check(failure is None, failure)
+        # Both sets of samples are retained and checked: invalid load is
+        # its own blocking error; value failures in valid load are reported
+        # independently. Never allow the environment error to mask a real
+        # text failure in another sample.
+        failure = exact_failure([r for r in RECEIPTS if r["load_valid"]])
+        if load_error and failure is None:
+            raise EnvironmentNotReady(load_error)
+        check(load_error is None and failure is None,
+              "; ".join(e for e in (load_error, failure) if e))
         # The old polling-arrival metric includes the cost of a new ADB
         # request. Use both actual API wall time and the independent streaming
         # receipt of the final guest key-up (a conservative host-time bound).
@@ -330,6 +358,8 @@ def main():
                   for r in RECEIPTS if r["length"] == 100),
               "100-character API or guest key-up exceeded one second")
     else:
+        if load_error:
+            raise EnvironmentNotReady(load_error)
         log("MEASUREMENT COMPLETE (not an assertion that text was delivered); see exact/loss receipts")
 
 
