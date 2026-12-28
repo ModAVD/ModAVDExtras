@@ -82,8 +82,9 @@ public final class Probe extends Activity {
                         if (y < h / 2) corner = x < w / 2 ? 0xea213e : 0x37bb12;
                         else corner = x < w / 2 ? 0x2813e1 : 0xc48119;
                         // Eight-pixel apron around a solid corner. Endpoints share
-                        // the adjacent solid color, so readback does not interpolate
-                        // a sharp color jump directly into the corner's interior.
+                        // the adjacent solid color. The shared frame generation
+                        // process was observed to differ at some color transitions;
+                        // its internal sampling/rounding algorithm is not established.
                         int mixed = 0;
                         for (int shift : new int[] {0, 8, 16}) {
                             int c = ((corner >> shift) & 255) * d + ((rgb >> shift) & 255) * (49 - d);

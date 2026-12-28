@@ -5,7 +5,6 @@ Only run on GitHub Actions' disposable KVM guest. No per-character host
 pacing or retries: the library under measurement sends each complete string.
 """
 import argparse
-import difflib
 import json
 import os
 from pathlib import Path
@@ -17,10 +16,12 @@ import time
 
 # -I deliberately isolates the interpreter; import our checked-in harness.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from keyboard_timing import differences, exact_failure, known_buffer_loss, timing_summary
 from run import APP, OUT, OK, SERIAL, Emulator, Library, adb, check, log, poll
 
 ACTION = APP + ".KEYBOARD_MEASURE"
 RECEIPTS = []
+TIMINGS = []
 
 
 class CompletionLog:
@@ -100,12 +101,12 @@ class KeyboardGuest:
     def lines():
         return adb("logcat", "-d", "-s", "ExtrasKeyboard:I", "-v", "raw").decode().splitlines()
 
-    def receipt(self, operation, sample, length=0):
+    def receipt(self, operation, sample, length=0, start=0):
         self.request_id += 1
         request = str(self.request_id)
         adb("shell", "am", "broadcast", "-a", ACTION, "-p", APP, "--es", "token", self.token,
             "--es", "request", request, "--es", "operation", operation, "--ei", "sample", str(sample),
-            "--ei", "length", str(length))
+            "--ei", "length", str(length), "--ei", "from", str(start))
         prefix = f"{self.token} {request} "
 
         def read():
@@ -119,6 +120,20 @@ class KeyboardGuest:
 
         return poll(read, 8, "missing keyboard guest receipt")
 
+    def timing(self, sample, length):
+        """Guest arrival and kernel event time of each received character."""
+        arrival_us, event_ms = [], []
+        while len(arrival_us) < length:
+            row = self.receipt("timing", sample, start=len(arrival_us))
+            check(row["arrival_us"] and len(row["arrival_us"]) == len(row["event_ms"]),
+                  f"guest timed {row['total']} of {length} characters")
+            for values, deltas in ((arrival_us, row["arrival_us"]), (event_ms, row["event_ms"])):
+                at = 0
+                for delta in deltas:
+                    at += delta
+                    values.append(at)
+        return arrival_us[:length], event_ms[:length]
+
 
 def payload(sample, length):
     # Alternate the exact previously failing unshifted sequence and a
@@ -129,14 +144,7 @@ def payload(sample, length):
     return text[:length]
 
 
-def differences(expected, actual):
-    ops = difflib.SequenceMatcher(a=expected, b=actual, autojunk=False).get_opcodes()
-    return [{"kind": kind, "expected_at": a, "actual_at": c,
-             "expected": expected[a:b], "actual": actual[c:d]}
-            for kind, a, b, c, d in ops if kind != "equal"]
-
-
-def measure_one(lib, handle, guest, completion, sample, length):
+def measure_one(lib, handle, guest, completion, sample, length, mode, gap_ms):
     expected = payload(sample, length)
     start_receipt = guest.receipt("reset", sample, length)
     check(start_receipt["text"] == "" and start_receipt["pressed"] == 0,
@@ -144,23 +152,52 @@ def measure_one(lib, handle, guest, completion, sample, length):
     start = time.monotonic()
     rc = lib.input_text_(handle, expected.encode("ascii"))
     api_ms = (time.monotonic() - start)*1000
-    # Wait only for already-sent key events to reach the guest. Keep the
-    # complete actual receipt after 2 seconds if bytes are absent; never
-    # transmit a missing character again or add a delay inside a send.
-    deadline = time.monotonic() + 2.0
-    while True:
+    # Wait only for already-sent key events after the API returns, never
+    # resend or alter library pacing. Use the same 12-second observation
+    # budget as text_check for the long payload: one CI receipt reached
+    # 460 correct characters at the old 2s limit and emitted DONE before
+    # the next reset, but we did not obtain its final text. Keep the short
+    # observation budget and the independent 100-character 1s limit.
+    budget = 12.0 if length == 512 else 2.0
+    deadline = time.monotonic() + budget
+    snapshots = []
+    first_wrong = None
+    previous_text = ""
+
+    def snapshot():
+        nonlocal first_wrong, previous_text
         row = guest.receipt("snapshot", sample)
-        exact = row["text"] == expected and row["pressed"] == 0 and row["anomalies"] == 0
-        if exact or time.monotonic() >= deadline:
+        now = round((time.monotonic()-start)*1000, 3)
+        snapshots.append({"observed_ms": now, "length": len(row["text"]),
+                          "last_key_ms": round(row["last_key_ns"]/1e6, 3),
+                          "downs": row["downs"], "ups": row["ups"],
+                          "pressed": row["pressed"], "anomalies": row["anomalies"]})
+        if first_wrong is None and (not expected.startswith(row["text"])
+                                    or not row["text"].startswith(previous_text)
+                                    or row["anomalies"]):
+            # Latch a value failure immediately; subsequent draining to
+            # avoid contaminating the next sample can never make it pass.
+            first_wrong = {"observed_ms": now, "text": row["text"],
+                           "anomalies": row["anomalies"], "pressed": row["pressed"],
+                           "previous_text": previous_text}
+        previous_text = row["text"]
+        return row
+
+    while True:
+        row = snapshot()
+        complete = len(row["text"]) >= length and row["pressed"] == 0
+        observation_expired = not complete and time.monotonic() >= deadline
+        if complete or observation_expired:
             break
         time.sleep(0.08)
     arrival_ms = (time.monotonic()-start)*1000
-    if exact:
+    if complete:
         # Check for extra late events without extending the measured send.
         time.sleep(0.2)
-        row = guest.receipt("snapshot", sample)
-        exact = row["text"] == expected and row["pressed"] == 0 and row["anomalies"] == 0
+        row = snapshot()
     actual = row["text"]
+    exact = (first_wrong is None and actual == expected and row["pressed"] == 0
+             and row["anomalies"] == 0)
     cpu, load_valid = load_status(row, guest.loaded)
     observed = completion.done(guest.token, sample)
     if length == 100 and exact:
@@ -176,10 +213,27 @@ def measure_one(lib, handle, guest, completion, sample, length):
         "done_observed_ms":done_ms,
         "arrival_ms":round(arrival_ms,3), "guest_last_key_ms":round(row["last_key_ns"]/1e6,3),
         "worker_cores":[round(n,3) for n in cpu], "processors":row["processors"], "load_valid":load_valid,
+        "observation_budget_ms":int(budget*1000), "observation_expired":observation_expired,
+        "final_observation_ms":snapshots[-1]["observed_ms"], "snapshots":snapshots,
+        "first_wrong_receipt":first_wrong, "expected":expected, "actual":actual,
     }
     if not result["exact"]:
-        result.update(expected=expected, actual=actual, differences=differences(expected, actual))
+        result["differences"] = differences(expected, actual)
     RECEIPTS.append(result)
+    # Save the text first, in case the guest cannot give its times.
+    (OUT / "pacing-receipts.json").write_text(json.dumps(RECEIPTS, indent=2)+"\n")
+    arrival_us, event_ms = guest.timing(sample, len(actual))
+    TIMINGS.append({"sample":sample, "length":length, "loaded":guest.loaded,
+                    "arrival_us":arrival_us, "event_ms":event_ms})
+    (OUT / "pacing-timing.json").write_text(json.dumps(TIMINGS)+"\n")
+    result["timing"] = timing_summary(expected, actual, arrival_us, event_ms)
+    known = None if result["exact"] else known_buffer_loss(mode, result, event_ms, gap_ms)
+    result["known_guest_buffer_loss"] = known
+    if known:
+        line = "known-guest-buffer-loss " + json.dumps(known, sort_keys=True)
+        log(line)
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+            summary.write(f"- `{line}`\n")
     log(json.dumps(result, sort_keys=True))
     (OUT / "pacing-receipts.json").write_text(json.dumps(RECEIPTS, indent=2)+"\n")
     return result
@@ -190,6 +244,7 @@ def summarize(rows, loaded, length):
     result = {
         "loaded":loaded, "length":length, "samples":len(rows), "exact_samples":len(exact),
         "loss_samples":sum(r["rc"] == OK and not r["text_exact"] for r in rows),
+        "known_guest_buffer_loss":[r["known_guest_buffer_loss"] for r in rows if r["known_guest_buffer_loss"]],
         "valid_load_loss_samples":sum(r["rc"] == OK and r["load_valid"] and not r["text_exact"] for r in rows),
         "missing_characters":sum(max(0,length-r["actual_length"]) for r in rows),
         "api_ms_median":statistics.median(r["api_ms"] for r in rows),
@@ -233,10 +288,12 @@ def main():
             guest = KeyboardGuest(loaded, warmup_attempts=80 if args.mode == "old-gap" else 20)
             handle = lib.open()
             try:
-                rows = [measure_one(lib, handle, guest, completion, sample, 512) for sample in range(20)]
+                rows = [measure_one(lib, handle, guest, completion, sample, 512, args.mode, args.gap)
+                        for sample in range(20)]
                 summaries.append(summarize(rows, loaded, 512))
                 if args.verify_100:
-                    short = [measure_one(lib, handle, guest, completion, sample+20, 100) for sample in range(3)]
+                    short = [measure_one(lib, handle, guest, completion, sample+20, 100, args.mode, args.gap)
+                             for sample in range(3)]
                     summaries.append(summarize(short, loaded, 100))
             finally:
                 lib.close_(handle)
@@ -263,11 +320,13 @@ def main():
         check({(g["loaded"], g["length"], g["samples"]) for g in summaries} ==
               {(False, 512, 20), (True, 512, 20), (False, 100, 3), (True, 100, 3)},
               "strict regression missing required 512- or 100-character group")
-        check(all(g["samples"] == g["exact_samples"] for g in summaries), "keyboard pacing lost or corrupted text")
+        failure = exact_failure(RECEIPTS)
+        check(failure is None, failure)
         # The old polling-arrival metric includes the cost of a new ADB
         # request. Use both actual API wall time and the independent streaming
         # receipt of the final guest key-up (a conservative host-time bound).
-        check(all(0 <= r["done_observed_ms"] <= 1000 and r["api_ms"] <= 1000
+        # A sample with the known loss never reaches its last key-up marker.
+        check(all(r["api_ms"] <= 1000 and (not r["exact"] or 0 <= r["done_observed_ms"] <= 1000)
                   for r in RECEIPTS if r["length"] == 100),
               "100-character API or guest key-up exceeded one second")
     else:

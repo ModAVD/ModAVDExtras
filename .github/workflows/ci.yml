@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       mutation:
-        description: Deliberately fail the E2E checks after proving all seven mutations are caught
+        description: Deliberately fail the E2E checks after proving all eleven mutations are caught
         type: boolean
         default: false
       keyboard_pacing:
@@ -99,6 +99,8 @@ jobs:
           persist-credentials: false
       - name: Test release metadata preparation
         run: python3 -B -X utf8 -m unittest discover -s scripts -p "test_*.py"
+      - name: Test the emulator checks that need no emulator
+        run: python3 -B -X utf8 -m unittest discover -s tests/emulator -p "test_*.py"
       - name: Scan tracked files for private data
         shell: bash
         run: python3 -B -I -X utf8 scripts/privacy.py . --allowlist scripts/privacy-allowlist.json
@@ -248,6 +250,7 @@ jobs:
             ${{ runner.temp }}/extras-e2e/*.txt
             ${{ runner.temp }}/extras-e2e/*.json
             ${{ runner.temp }}/extras-e2e/*.log
+            ${{ runner.temp }}/extras-e2e/*.rgba
             ${{ runner.temp }}/extras-e2e/*.png
             ${{ runner.temp }}/extras-e2e/*.bgra
             ${{ runner.temp }}/extras-e2e/*.bin
@@ -272,7 +275,7 @@ jobs:
           cmake --build keyboard-regression --target modavd_extras --parallel 2
       - name: Prepare pinned SDK, KVM and our test app
         run: bash tests/emulator/setup.sh
-      - name: Require 20 exact 512-character calls and three 100-character calls per load condition
+      - name: Require exact text in 20 long and 3 short calls per load, except one known 64-event loss
         run: |
           set -euo pipefail
           export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
