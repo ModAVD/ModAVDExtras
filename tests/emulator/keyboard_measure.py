@@ -5,7 +5,6 @@ Only run on GitHub Actions' disposable KVM guest. No per-character host
 pacing or retries: the library under measurement sends each complete string.
 """
 import argparse
-import difflib
 import json
 import os
 from pathlib import Path
@@ -17,10 +16,12 @@ import time
 
 # -I deliberately isolates the interpreter; import our checked-in harness.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from keyboard_timing import differences, timing_summary
 from run import APP, OUT, OK, SERIAL, Emulator, Library, adb, check, log, poll
 
 ACTION = APP + ".KEYBOARD_MEASURE"
 RECEIPTS = []
+TIMINGS = []
 
 
 class CompletionLog:
@@ -100,12 +101,12 @@ class KeyboardGuest:
     def lines():
         return adb("logcat", "-d", "-s", "ExtrasKeyboard:I", "-v", "raw").decode().splitlines()
 
-    def receipt(self, operation, sample, length=0):
+    def receipt(self, operation, sample, length=0, start=0):
         self.request_id += 1
         request = str(self.request_id)
         adb("shell", "am", "broadcast", "-a", ACTION, "-p", APP, "--es", "token", self.token,
             "--es", "request", request, "--es", "operation", operation, "--ei", "sample", str(sample),
-            "--ei", "length", str(length))
+            "--ei", "length", str(length), "--ei", "from", str(start))
         prefix = f"{self.token} {request} "
 
         def read():
@@ -119,6 +120,20 @@ class KeyboardGuest:
 
         return poll(read, 8, "missing keyboard guest receipt")
 
+    def timing(self, sample, length):
+        """Guest arrival and kernel event time of each received character."""
+        arrival_us, event_ms = [], []
+        while len(arrival_us) < length:
+            row = self.receipt("timing", sample, start=len(arrival_us))
+            check(row["arrival_us"] and len(row["arrival_us"]) == len(row["event_ms"]),
+                  f"guest timed {row['total']} of {length} characters")
+            for values, deltas in ((arrival_us, row["arrival_us"]), (event_ms, row["event_ms"])):
+                at = 0
+                for delta in deltas:
+                    at += delta
+                    values.append(at)
+        return arrival_us[:length], event_ms[:length]
+
 
 def payload(sample, length):
     # Alternate the exact previously failing unshifted sequence and a
@@ -127,13 +142,6 @@ def payload(sample, length):
                    for n in range(128))
     check(length <= len(text), "measurement length exceeds the payload")
     return text[:length]
-
-
-def differences(expected, actual):
-    ops = difflib.SequenceMatcher(a=expected, b=actual, autojunk=False).get_opcodes()
-    return [{"kind": kind, "expected_at": a, "actual_at": c,
-             "expected": expected[a:b], "actual": actual[c:d]}
-            for kind, a, b, c, d in ops if kind != "equal"]
 
 
 def measure_one(lib, handle, guest, completion, sample, length):
@@ -212,6 +220,14 @@ def measure_one(lib, handle, guest, completion, sample, length):
     if not result["exact"]:
         result["differences"] = differences(expected, actual)
     RECEIPTS.append(result)
+    # Save the text verdict first: the timing below is evidence only and never
+    # turns a wrong text into an accepted one.
+    (OUT / "pacing-receipts.json").write_text(json.dumps(RECEIPTS, indent=2)+"\n")
+    arrival_us, event_ms = guest.timing(sample, len(actual))
+    TIMINGS.append({"sample":sample, "length":length, "loaded":guest.loaded,
+                    "arrival_us":arrival_us, "event_ms":event_ms})
+    (OUT / "pacing-timing.json").write_text(json.dumps(TIMINGS)+"\n")
+    result["timing"] = timing_summary(expected, actual, arrival_us, event_ms)
     log(json.dumps(result, sort_keys=True))
     (OUT / "pacing-receipts.json").write_text(json.dumps(RECEIPTS, indent=2)+"\n")
     return result

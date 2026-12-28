@@ -38,7 +38,10 @@ public final class KeyboardProbe extends Activity {
     private boolean loaded;
     private int sample, anomalies, downs, ups, expectedLength;
     private boolean completionAnnounced;
-    private long sampleWall, lastKey;
+    private long sampleWall, sampleUptime, lastKey;
+    // Per received character, both relative to the reset: when this Activity
+    // got it, and the time the guest kernel stamped on the key event.
+    private final long[] arrivalUs = new long[4096], eventMs = new long[4096];
     private boolean receiverRegistered;
 
     private final BroadcastReceiver receiver = new BroadcastReceiver() {
@@ -53,12 +56,30 @@ public final class KeyboardProbe extends Activity {
                 pressed.clear();
                 anomalies = downs = ups = 0;
                 sampleWall = SystemClock.elapsedRealtimeNanos();
+                sampleUptime = SystemClock.uptimeMillis();
                 lastKey = sampleWall;
                 for (int i = 0; i < 2; ++i) sampleCpu[i] = workerCpu.get(i);
             }
             try {
                 JSONObject result = new JSONObject();
                 result.put("sample", sample);
+                if ("timing".equals(intent.getStringExtra("operation"))) {
+                    // Deltas and 256 characters per receipt keep the line below
+                    // the 4 KB limit of one logcat record.
+                    int from = intent.getIntExtra("from", 0);
+                    int total = Math.min(received.length(), arrivalUs.length);
+                    JSONArray arrivals = new JSONArray(), events = new JSONArray();
+                    for (int i = from; i < Math.min(from + 256, total); ++i) {
+                        arrivals.put(arrivalUs[i] - (i == from ? 0 : arrivalUs[i - 1]));
+                        events.put(eventMs[i] - (i == from ? 0 : eventMs[i - 1]));
+                    }
+                    result.put("loaded", loaded);
+                    result.put("total", total);
+                    result.put("arrival_us", arrivals);
+                    result.put("event_ms", events);
+                    Log.i(TAG, token + " " + request + " " + result.toString());
+                    return;
+                }
                 result.put("text", received.toString());
                 result.put("downs", downs);
                 result.put("ups", ups);
@@ -125,6 +146,7 @@ public final class KeyboardProbe extends Activity {
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
         final int code = event.getKeyCode();
+        final int before = received.length();
         if (event.getAction() == KeyEvent.ACTION_DOWN) {
             ++downs;
             if (!pressed.add(code)) ++anomalies;
@@ -144,6 +166,10 @@ public final class KeyboardProbe extends Activity {
             ++anomalies;
         }
         lastKey = SystemClock.elapsedRealtimeNanos();
+        for (int i = before; i < Math.min(received.length(), arrivalUs.length); ++i) {
+            arrivalUs[i] = (lastKey - sampleWall) / 1000;
+            eventMs[i] = event.getEventTime() - sampleUptime;
+        }
         // One timestampable completion marker, not a per-key log or an
         // acknowledgement to the library. The final snapshot still checks
         // every character, extra late events and key pairing.
