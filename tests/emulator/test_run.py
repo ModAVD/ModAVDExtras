@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Parts of run.py that need no emulator: the legacy tear classifier, and waiting
 for a still picture while adb fails."""
+import contextlib
+import io
 import os
 from pathlib import Path
 import subprocess as sp
@@ -73,7 +75,10 @@ class StillPicture(unittest.TestCase):
 
     def test_adb_gone_for_good_is_an_environment_failure(self):
         self.frames = iter(())
-        with self.assertRaisesRegex(run.EnvironmentNotReady, "adb failed in 360 of them"):
+        # The real logger still writes its diagnostic receipt, but avoid
+        # printing hundreds of simulated failures into the unit-test log.
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(
+                run.EnvironmentNotReady, "adb failed in 360 of them"):
             run.stable_guest_snapshot(2, 2, "test")
 
     def test_adb_keeps_its_stderr_and_still_fails(self):

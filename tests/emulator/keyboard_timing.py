@@ -97,6 +97,12 @@ def known_buffer_loss(mode, row, event_ms, gap_ms):
     if (mode != "require-exact" or row["rc"] != 0 or count <= 0 or len(event_ms) != len(actual)
             or row["pressed"] or row["anomalies"] or row["downs"] != row["ups"]):
         return None
+    # A missing 64-event piece must also remove exactly 16 key presses
+    # (press + SYN_REPORT + release + SYN_REPORT for every pressed key).
+    # In particular, balanced down/up counts alone cannot prove this.
+    missing_downs = key_events(expected)//4 - row["downs"]
+    if missing_downs != BUFFER_EVENTS//4:
+        return None
     # Every position where cutting one piece out of the text gives what came;
     # not at either end, where the kernel time of one side is missing.
     for at in range(1, len(actual)):
@@ -108,8 +114,22 @@ def known_buffer_loss(mode, row, event_ms, gap_ms):
         if key_events(missing) == BUFFER_EVENTS and abs(beyond) <= 2*gap_ms:
             return {"sample": row["sample"], "length": row["length"], "loaded": row["loaded"],
                     "expected_at": at, "missing": missing, "events": BUFFER_EVENTS,
+                    "missing_downs": missing_downs,
                     "kernel_gap_ms": event_ms[at]-event_ms[at-1], "kernel_gap_beyond_missing_ms": beyond}
     return None
+
+
+def load_environment_failures(rows):
+    """Report every sample in the wrong environment, separately from text loss.
+
+    These are real measurements, not discarded or retried samples. The job
+    still fails its load gate. Keep the text outcome visible, while only a
+    sample that met its load target can establish a valid text-loss result.
+    """
+    return [{"sample": r["sample"], "length": r["length"], "loaded": r["loaded"],
+             "processors": r["processors"], "worker_cores": r["worker_cores"],
+             "text_exact": r["text_exact"], "actual_length": r["actual_length"]}
+            for r in rows if not r["load_valid"]]
 
 
 def exact_failure(rows):

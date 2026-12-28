@@ -41,7 +41,7 @@ A C library that takes frames straight from a [ModAVD](https://github.com/ModAVD
 |---|---|---|
 | Windows x64 | `modavd_extras.dll`, the compatibility shell `external_renderer_ipc.dll` | Included in the ModAVD package; MAA and MaaFramework use it directly |
 | macOS arm64 | `libmodavd_extras.dylib` | Optional build, missing from some releases; capture was tested with the official Android Emulator |
-| Linux x64 | `libmodavd_extras.so` | Only built and unit-tested in CI |
+| Linux x64 | `libmodavd_extras.so` | Built and unit-tested in CI; end-to-end tested with the official Android Emulator |
 
 ## API
 
