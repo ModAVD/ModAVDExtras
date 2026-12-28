@@ -334,6 +334,25 @@ def focused_clear_window(windows):
         visible = ("true" in shown or
                    (not shown and "mHasSurface=true" in block and "isReadyForDisplay()=true" in block))
         if visible:
+            # Android 35 can retain a shown Surface under the insets-animation
+            # leash even though its status/navigation bar window AND its exact
+            # provided inset are hidden. The first CI diagnostic captured
+            # isVisible=false, isReadyForDisplay()=false, source visible=false
+            # and an unobscured bitmap for both StatusBar and Taskbar.
+            # Do not exempt visible/transient bars or any other window.
+            inset = None
+            if re.search(r"\bmAttrs=\{[^\n]*\bty=STATUS_BAR\b", block):
+                inset = "statusBars"
+            elif re.search(r"\bmAttrs=\{[^\n]*\bty=NAVIGATION_BAR\b", block):
+                inset = "navigationBars"
+            if inset and "isVisible=false" in block and "isReadyForDisplay()=false" in block:
+                provider = re.search(r"InsetsFrameProvider: \{id=#([0-9a-fA-F]+),[^\n]*\btype=" +
+                                     inset + r"\b", block)
+                if provider:
+                    flags = re.findall(r"\bInsetsSource id=" + re.escape(provider.group(1)) +
+                                       r" type=" + inset + r"\b[^\r\n]*\bvisible=(true|false)", windows)
+                    if flags and all(flag == "false" for flag in flags):
+                        continue
             return False, "shown window above Probe: " + window.group(1)
     return False, "focused Probe absent from the display window list"
 
@@ -375,7 +394,7 @@ def stable_guest_snapshot(w, h, label):
                 last_windows = adb("shell", "dumpsys", "window").decode(errors="replace")
                 clear, focus = focused_clear_window(last_windows)
                 if clear:
-                    record("guest-frame-stable", label=label, width=w, height=h,
+                    record("guest-frame-stable", capture_label=label, width=w, height=h,
                            focus=focus, boot_animation=animation.decode(),
                            identical_frames=3, attempts=attempts,
                            guest_rgba_sha256=hashlib.sha256(last_frame).hexdigest())
