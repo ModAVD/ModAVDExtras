@@ -116,6 +116,17 @@ class KnownBufferLoss(unittest.TestCase):
         for count in (15, 17, 32):
             self.assertIsNone(self.known(*sample(range(41, 41+count))), count)
 
+    def test_exactly_sixteen_missing_downs_does_not_replace_the_event_gate(self):
+        # The balanced down/up count is made to look like one 64-event loss,
+        # while the missing text contains 17 plain characters = 68 events.
+        # Removing the missing-text event gate must make this test fail,
+        # independently of the newly added down-count gate.
+        row, events = sample(range(41, 58), downs=key_events(TEXT)//4-16,
+                             ups=key_events(TEXT)//4-16)
+        self.assertEqual(key_events(TEXT)//4 - row["downs"], 16)
+        self.assertEqual(key_events(TEXT[41:58]), 68)
+        self.assertIsNone(self.known(row, events))
+
     def test_two_holes(self):
         self.assertIsNone(self.known(*sample(range(41, 49), range(80, 88))))
 
