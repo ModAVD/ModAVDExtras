@@ -42,5 +42,8 @@ jobs:
             ${{ runner.temp }}/extras-e2e/*.txt
             ${{ runner.temp }}/extras-e2e/*.json
             ${{ runner.temp }}/extras-e2e/*.log
-            ${{ runner.temp }}/extras-e2e/dynamic-failure.rgba
+            ${{ runner.temp }}/extras-e2e/*.rgba
+            ${{ runner.temp }}/extras-e2e/*.png
+            ${{ runner.temp }}/extras-e2e/*.bgra
+            ${{ runner.temp }}/extras-e2e/*.bin
           if-no-files-found: warn

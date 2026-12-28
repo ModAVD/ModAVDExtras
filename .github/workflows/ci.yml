@@ -8,9 +8,14 @@ on:
   workflow_dispatch:
     inputs:
       mutation:
-        description: Deliberately fail the E2E checks after proving all nine mutations are caught
+        description: Deliberately fail the E2E checks after proving all eleven mutations are caught
         type: boolean
         default: false
+      keyboard_pacing:
+        description: Collect the keyboard pacing matrix or intentionally reproduce the old gap under load
+        type: choice
+        options: ["off", matrix, old-gap]
+        default: "off"
 
 permissions:
   contents: read
@@ -243,5 +248,102 @@ jobs:
             ${{ runner.temp }}/extras-e2e/*.txt
             ${{ runner.temp }}/extras-e2e/*.json
             ${{ runner.temp }}/extras-e2e/*.log
-            ${{ runner.temp }}/extras-e2e/dynamic-failure.rgba
+            ${{ runner.temp }}/extras-e2e/*.rgba
+            ${{ runner.temp }}/extras-e2e/*.png
+            ${{ runner.temp }}/extras-e2e/*.bgra
+            ${{ runner.temp }}/extras-e2e/*.bin
+          if-no-files-found: warn
+
+  keyboard-regression:
+    name: Linux / real keyboard text delivery
+    needs: [windows, privacy, zizmor, linux-instrumented, windows-instrumented]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      MUTATION: "false"
+    steps:
+      - name: Checkout without persistent credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the normal published library target
+        run: |
+          set -euo pipefail
+          cmake -S . -B keyboard-regression -DCMAKE_BUILD_TYPE=Release
+          cmake --build keyboard-regression --target modavd_extras --parallel 2
+      - name: Prepare pinned SDK, KVM and our test app
+        run: bash tests/emulator/setup.sh
+      - name: Require 20 exact 512-character calls and three 100-character calls per load condition
+        run: |
+          set -euo pipefail
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/extras-avds"
+          python3 -I tests/emulator/keyboard_measure.py keyboard-regression/libmodavd_extras.so \
+            --chunk 1 --gap 8 --mode require-exact --verify-100
+      - name: Archive exact text, load and timing receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: keyboard-regression
+          path: |
+            ${{ runner.temp }}/extras-e2e/pacing-*.json
+            ${{ runner.temp }}/extras-e2e/keyboard-guest.log
+            ${{ runner.temp }}/extras-e2e/keyboard-completion-stream.log
+            ${{ runner.temp }}/extras-e2e/keyboard-pacing-emulator.log
+            ${{ runner.temp }}/extras-e2e/receipt.txt
+            ${{ runner.temp }}/extras-e2e/emulator-version.txt
+            ${{ runner.temp }}/extras-e2e/sdk-pin-receipt.json
+          if-no-files-found: warn
+
+  keyboard-pacing:
+    name: Keyboard pacing / chunk ${{ matrix.chunk }}, gap ${{ matrix.gap }} ms
+    # The matrix is opt-in and waits for the ordinary jobs, so at most eight
+    # jobs run concurrently. Ordinary E2E failures remain independently red.
+    needs: [windows, posix, privacy, zizmor, linux-instrumented, windows-instrumented, emulator-e2e, keyboard-regression]
+    if: ${{ always() && (inputs.keyboard_pacing == 'matrix' || inputs.keyboard_pacing == 'old-gap') && needs.privacy.result == 'success' && needs.zizmor.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix: ${{ fromJSON(inputs.keyboard_pacing == 'old-gap' && '{"chunk":[4],"gap":[4]}' || '{"chunk":[1,2,4],"gap":[4,8,12,20]}') }}
+    env:
+      CHUNK: ${{ matrix.chunk }}
+      GAP_MS: ${{ matrix.gap }}
+      MEASURE_MODE: ${{ inputs.keyboard_pacing == 'old-gap' && 'old-gap' || 'measure' }}
+      MUTATION: "false"
+    steps:
+      - name: Checkout without persistent credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build isolated keyboard measurement library
+        run: |
+          set -euo pipefail
+          cmake -S . -B keyboard-measure -DCMAKE_BUILD_TYPE=Release \
+            -DMODAVD_EXTRAS_KEYBOARD_MEASURE=ON \
+            "-DMODAVD_MEASURE_KEYBOARD_CHUNK=$CHUNK" "-DMODAVD_MEASURE_KEYBOARD_GAP_MS=$GAP_MS"
+          cmake --build keyboard-measure --target modavd_extras_keyboard_measurement --parallel 2
+      - name: Prepare pinned SDK, KVM and our test app
+        run: bash tests/emulator/setup.sh
+      - name: Measure 20 complete 512-character calls per load condition
+        run: |
+          set -euo pipefail
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/extras-avds"
+          python3 -I tests/emulator/keyboard_measure.py keyboard-measure/libmodavd_extras_keyboard_measurement.so \
+            --chunk "$CHUNK" --gap "$GAP_MS" --mode "$MEASURE_MODE"
+      - name: Archive exact text, load and timing receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: keyboard-pacing-${{ matrix.chunk }}-${{ matrix.gap }}
+          path: |
+            ${{ runner.temp }}/extras-e2e/pacing-*.json
+            ${{ runner.temp }}/extras-e2e/keyboard-guest.log
+            ${{ runner.temp }}/extras-e2e/keyboard-completion-stream.log
+            ${{ runner.temp }}/extras-e2e/keyboard-pacing-emulator.log
+            ${{ runner.temp }}/extras-e2e/receipt.txt
+            ${{ runner.temp }}/extras-e2e/emulator-version.txt
+            ${{ runner.temp }}/extras-e2e/sdk-pin-receipt.json
           if-no-files-found: warn

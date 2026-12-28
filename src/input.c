@@ -273,8 +273,8 @@ int modavd_touch_release_all(modavd_handle h)
  *   BACK, HOME and the other keys that type nothing.
  * - "event text <text>" types on that keyboard, every emulator has it. It can
  *   type printable ASCII, and drops a whole burst when more keys arrive than
- *   the guest keyboard's queue holds, so the text goes a few characters at a
- *   time.
+ *   the guest keyboard's queue holds, so the text goes one character at a time
+ *   with a pause after each character.
  * - "ime commit <text>" / "ime key <code>" hand text and editing keys to the
  *   focused text field through the host input method (org.modavd.ime, ModAVD
  *   0.35.0 and later). Any language; needs that input method to be the
@@ -454,8 +454,15 @@ int mx_text_commit_command(char* buf, size_t cap, const char** text, int* newlin
     return n;
 }
 
+#ifdef MX_KEYBOARD_PACING_TEST_HOOK
+extern void mx_test_keyboard_pacing_observe(int ms);
+#endif
+
 static void sleep_ms(int ms)
 {
+#ifdef MX_KEYBOARD_PACING_TEST_HOOK
+    mx_test_keyboard_pacing_observe(ms);
+#endif
 #ifdef _WIN32
     Sleep((DWORD)ms);
 #else

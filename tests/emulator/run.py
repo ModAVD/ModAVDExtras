@@ -2,7 +2,9 @@
 """Run only on the ephemeral GitHub-hosted Linux runner. Public API via ctypes."""
 import ctypes as C
 import functools
+import hashlib
 import json
+import re
 import os
 from pathlib import Path
 import signal
@@ -10,6 +12,7 @@ import struct
 import subprocess as sp
 import sys
 import time
+import zlib
 
 PORT = 5560
 SERIAL = f"emulator-{PORT}"
@@ -23,6 +26,7 @@ SHM_PATH = Path(f"/dev/shm/videmulator{PORT}")
 # Observed maxima in pinned official shared frame generation: 949/0/982. Allow a
 # small, explicit margin only on the observed transition column and aprons.
 GRADIENT_LIMITS = {(480, 800): 1000, (800, 480): 0, (640, 960): 1024}
+MAX_LEGACY_TEARS = 2
 SAMPLES = []
 REDS = []
 
@@ -37,6 +41,10 @@ class BootFailure(RuntimeError):
 
 class EmulatorFailure(RuntimeError):
     pass
+
+
+class EnvironmentNotReady(OracleFailure):
+    """Guest boot/focus/visible-window/stability precondition, not a pixel mismatch."""
 
 
 def check(condition, message):
@@ -75,10 +83,12 @@ def poll(fn, seconds, message):
     raise OracleFailure(message)
 
 
-def mutation_check(label, fn):
+def mutation_check(label, fn, expected_error=None):
     try:
         fn()
     except OracleFailure as exc:
+        if expected_error is not None:
+            check(expected_error in str(exc), f"{label}: unrelated failure: {exc}")
         log(f"MUTANT KILLED {label}: {exc}")
         REDS.append(label)
         return
@@ -277,6 +287,155 @@ def get_guest_frame(w, h):
     return raw[16:]
 
 
+def save_rgba_png(path, pixels, w, h):
+    """Archive the exact raw guest image that was actually compared."""
+    check(len(pixels) == w*h*4, "cannot archive malformed RGBA frame")
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    stride = w*4
+    rows = b"".join(b"\0" + pixels[i:i+stride] for i in range(0, len(pixels), stride))
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" +
+                     chunk(b"IHDR", struct.pack(">2I5B", w, h, 8, 6, 0, 0, 0)) +
+                     chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+def guest_failure_diagnostics(label):
+    """Failure-only snapshot and full focus/window list, on our disposable CI guest."""
+    try:
+        (OUT / f"{label}-windows.txt").write_bytes(adb("shell", "dumpsys", "window"))
+    except (sp.SubprocessError, OSError) as exc:
+        log(f"{label}: window diagnostic unavailable: {exc}")
+    remote = "/data/local/tmp/extras-probe-diagnostic.png"
+    try:
+        adb("shell", "screencap", "-p", remote)
+        adb("pull", remote, str(OUT / f"{label}-guest.png"))
+    except (sp.SubprocessError, OSError) as exc:
+        log(f"{label}: PNG diagnostic unavailable: {exc}")
+    finally:
+        try:
+            adb("shell", "rm", "-f", remote)
+        except (sp.SubprocessError, OSError) as exc:
+            log(f"{label}: diagnostic PNG cleanup unavailable: {exc}")
+
+
+def focused_clear_window(windows):
+    """Look at the Android window manager independently of the expected test image.
+
+    The window list is in top-to-bottom Z order. Reject a shown window above
+    our focused Activity on the same display, including non-focusable overlays.
+    A retained but hidden surface is not an overlay. Keep the entire dump on
+    failure instead of guessing that a status/dialog/launch window was absent.
+    """
+    focus = re.search(r"(?m)^[ \t]*mCurrentFocus=Window\{([^}\r\n]+)\}", windows)
+    if focus is None:
+        return False, "no focused window"
+    fields = focus.group(1).split()
+    if not any(item in (APP + "/.Probe", APP + "/" + APP + ".Probe") for item in fields):
+        return False, "focus is not the Probe: " + focus.group(1)
+    records = list(re.finditer(r"(?m)^[ \t]*Window #\d+ Window\{([^}\r\n]+)\}:", windows))
+    for index, window in enumerate(records):
+        if window.group(1).split()[0] == fields[0]:
+            return True, focus.group(1)
+        end = records[index+1].start() if index+1 < len(records) else len(windows)
+        block = windows[window.end():end]
+        display = re.search(r"\bmDisplayId=(\d+)", block)
+        if display and display.group(1) != "0":
+            continue
+        visibility = re.search(r"\bmViewVisibility=(0x[0-9a-fA-F]+)", block)
+        if visibility and visibility.group(1) != "0x0":
+            continue
+        shown = re.findall(r"(?:\bmSurfaceShown=|\bSurface:\s*shown=)(true|false)", block)
+        visible = ("true" in shown or
+                   (not shown and "mHasSurface=true" in block and "isReadyForDisplay()=true" in block))
+        if visible:
+            # Android 35 can retain a shown Surface under the insets-animation
+            # leash even though its status/navigation bar window AND its exact
+            # provided inset are hidden. The first CI diagnostic captured
+            # isVisible=false, isReadyForDisplay()=false, source visible=false
+            # and an unobscured bitmap for both StatusBar and Taskbar.
+            # Do not exempt visible/transient bars or any other window.
+            inset = None
+            if re.search(r"\bmAttrs=\{[^\n]*\bty=STATUS_BAR\b", block):
+                inset = "statusBars"
+            elif re.search(r"\bmAttrs=\{[^\n]*\bty=NAVIGATION_BAR\b", block):
+                inset = "navigationBars"
+            if inset and "isVisible=false" in block and "isReadyForDisplay()=false" in block:
+                provider = re.search(r"InsetsFrameProvider: \{id=#([0-9a-fA-F]+),[^\n]*\btype=" +
+                                     inset + r"\b", block)
+                if provider:
+                    flags = re.findall(r"\bInsetsSource id=" + re.escape(provider.group(1)) +
+                                       r" type=" + inset + r"\b[^\r\n]*\bvisible=(true|false)", windows)
+                    if flags and all(flag == "false" for flag in flags):
+                        continue
+            return False, "shown window above Probe: " + window.group(1)
+    return False, "focused Probe absent from the display window list"
+
+
+def stable_guest_snapshot(w, h, label):
+    """Independent environment gate: boot animation over, no covering window,
+    and three consecutive *identical* Android screenshots. Do NOT compare the
+    expected test image while waiting; a stable wrong image is a real failure.
+    Invalid raw screenshot headers/lengths also fail immediately.
+    """
+    deadline = time.monotonic() + 90
+    previous = None
+    stable = 0
+    attempts = 0
+    last_windows = ""
+    last_frame = None
+    reason = "boot/focus precondition has not been checked"
+    while time.monotonic() < deadline:
+        attempts += 1
+        boot = adb("shell", "getprop", "sys.boot_completed").strip()
+        animation = adb("shell", "getprop", "init.svc.bootanim").strip()
+        animation_exit = adb("shell", "getprop", "service.bootanim.exit").strip()
+        last_windows = adb("shell", "dumpsys", "window").decode(errors="replace")
+        clear, focus = focused_clear_window(last_windows)
+        if boot != b"1" or not (animation == b"stopped" or (not animation and animation_exit == b"1")):
+            reason = f"boot/animation not ready: boot={boot!r}, animation={animation!r}, exit={animation_exit!r}"
+            stable, previous = 0, None
+        elif not clear:
+            reason = focus
+            stable, previous = 0, None
+        else:
+            last_frame = get_guest_frame(w, h)
+            stable = stable+1 if previous == last_frame else 1
+            previous = last_frame
+            reason = f"consecutive identical frames={stable}/3"
+            if stable == 3:
+                # The exact final screenshot must still be surrounded by the
+                # same focused unoccluded Activity, not a window transition.
+                last_windows = adb("shell", "dumpsys", "window").decode(errors="replace")
+                clear, focus = focused_clear_window(last_windows)
+                if clear:
+                    record("guest-frame-stable", capture_label=label, width=w, height=h,
+                           focus=focus, boot_animation=animation.decode(),
+                           identical_frames=3, attempts=attempts,
+                           guest_rgba_sha256=hashlib.sha256(last_frame).hexdigest())
+                    return last_frame, last_windows
+                reason = focus
+                stable, previous = 0, None
+        if attempts == 1 or attempts % 5 == 0:
+            log(f"{label}: environment precondition: {reason}")
+        time.sleep(0.25)
+    (OUT / f"{label}-unstable-windows.txt").write_text(last_windows)
+    if last_frame is not None:
+        save_rgba_png(OUT / f"{label}-unstable-last.png", last_frame, w, h)
+    raise EnvironmentNotReady(f"environment not ready: {label}: {reason}; attempts={attempts}")
+
+
+def require_guest_pattern(w, h, expected, label):
+    actual, windows = stable_guest_snapshot(w, h, label)
+    if actual != expected:
+        # Keep the *actual compared* image, not just another screenshot later.
+        save_rgba_png(OUT / f"{label}-stable-actual.png", actual, w, h)
+        save_rgba_png(OUT / f"{label}-expected.png", expected, w, h)
+        (OUT / f"{label}-stable-windows.txt").write_text(windows)
+        raise OracleFailure(f"{label}: stable guest bitmap differs from intended pattern")
+
+
 class Guest:
     def __init__(self):
         self.token = 0
@@ -461,16 +620,27 @@ def direct_capture(lib, handle, fmt, flag, w, h):
             if result is None:
                 return None
             info, actual = result
-            if (info.frame_number, info.timestamp_us) != (frame, stamp):
-                return None
             if os.pread(fd, 24, 0) != header:
                 return None
+            # Only a changed producer header justifies another alignment attempt.
+            # With the same header on both sides, wrong returned metadata is an
+            # ABI-value failure, not a new publication to wait out.
+            if (info.frame_number, info.timestamp_us) != (frame, stamp):
+                name = f"direct-failure-{w}x{h}-{frame}-{fmt}-{flag}-metadata-{info.frame_number}-{info.timestamp_us}"
+                (OUT / f"{name}-producer.bgra").write_bytes(bgra)
+                (OUT / f"{name}-actual.bin").write_bytes(actual)
+                raise OracleFailure(f"direct producer metadata mismatch: fmt={fmt} flags={flag} "
+                                    f"expected frame={frame} timestamp={stamp}, returned "
+                                    f"frame={info.frame_number} timestamp={info.timestamp_us}")
             # This independent reorder starts from POSIX producer BGRA, not
             # from an output previously returned by the library.
             rgba = formatted(bgra, BGRA, False, w, h)
             wanted = formatted(rgba, fmt, bool(flag), w, h)
             if actual != wanted:
                 first = next((i for i, (a, b) in enumerate(zip(actual, wanted)) if a != b), None)
+                name = f"direct-failure-{w}x{h}-{frame}-{fmt}-{flag}"
+                (OUT / f"{name}-producer.bgra").write_bytes(bgra)
+                (OUT / f"{name}-actual.bin").write_bytes(actual)
                 raise OracleFailure(f"direct producer conversion mismatch fmt={fmt} flags={flag} "
                                     f"frame={frame} byte={first}")
             return info, actual, rgba
@@ -482,9 +652,8 @@ def direct_capture(lib, handle, fmt, flag, w, h):
 def static_capture(lib, guest, phase=0, landscape=False, geometry=None):
     w, h = geometry or guest.show(phase=phase, landscape=landscape)
     rgba = pattern(w, h, phase)
-    # Independent guest API validates the app actually displayed the intended pixels.
-    # Wait for the first freshly drawn frame, then compare exactly; no guessed color tolerance.
-    poll(lambda: True if get_guest_frame(w, h) == rgba else None, 15, "guest bitmap differs from intended pattern")
+    # Only the environment gate may wait; judge the stable guest image once.
+    require_guest_pattern(w, h, rgba, f"static-{guest.token}")
     handle = lib.open()
     try:
         layout = capture_layout(lib, handle)
@@ -499,14 +668,11 @@ def static_capture(lib, guest, phase=0, landscape=False, geometry=None):
             physical_ref = to_natural(rgba, w, h, rotation)
         else:
             raise OracleFailure(f"unexpected shared geometry {fw}x{fh} for guest {w}x{h} rotation={guest.rotation}")
-        _, shared = wait_frame(lib, handle, fw, fh, (physical_ref,))
-        normalized = from_natural(shared,w,h,rotation) if rotation else shared
         frames = []
         pixel_errors = []
         direct_attempts = []
-        source_error = pixel_error(normalized, rgba, RGBA, False, w, h)
-        if source_error is None:
-            pixel_diagnostics(normalized, rgba, w, h)
+        shared = None
+        source_error = None
         for fmt in (BGRA, BGR, RGBA):
             for flag in (0, BOTTOM_UP):
                 probe = FrameInfo(C.sizeof(FrameInfo))
@@ -520,6 +686,10 @@ def static_capture(lib, guest, phase=0, landscape=False, geometry=None):
                 error = pixel_error(logical_producer, rgba, RGBA, False, w, h)
                 if error is None:
                     pixel_diagnostics(logical_producer, rgba, w, h)
+                    save_rgba_png(OUT / f"static-{guest.token}-producer-mismatch.png", logical_producer, w, h)
+                    raise OracleFailure("shared frame generation differed from guest pattern beyond strictly bounded gradient error")
+                if shared is None:
+                    shared, source_error = producer, error
                 pixel_errors.append(error)
                 frames.append(info.frame_number)
         record("static-six-formats", width=w, height=h, phase=phase, landscape=landscape,
@@ -537,7 +707,9 @@ def static_capture(lib, guest, phase=0, landscape=False, geometry=None):
             mutation_check("pixels-channel", lambda: assert_pixels(
                 lib.capture(handle, BGRA, 0, fw, fh)[1], physical_ref, RGBA, False, fw, fh, "wrong channel order"))
             solid = 4*((fh//2)*fw + fw//6)
-            grad = 4*((fh//2)*fw + 5*fw//6)
+            # First scenario is portrait; this is the measured transition column.
+            check(gradient_at(2*fw//3, fh//2, fw, fh), "gradient mutant outside the permitted column")
+            grad = 4*((fh//2)*fw + 2*fw//3)
             for label, offset, delta in (("pixels-solid", solid, 1),
                                          ("pixels-alpha", solid+3, -1),
                                          ("pixels-gradient", grad, -2)):
@@ -546,6 +718,25 @@ def static_capture(lib, guest, phase=0, landscape=False, geometry=None):
                 corrupted[offset] = expected + delta if 0 <= expected+delta <= 255 else expected-delta
                 mutation_check(label, lambda: assert_pixels(
                     bytes(corrupted), physical_ref, RGBA, False, fw, fh, label))
+            # Alter only the ABI metadata from a real capture. Keep the producer
+            # reads, normal alignment logic and value check intact; a timeout or
+            # unrelated pixel error does NOT count as killing either mutation.
+            class WrongMetadata:
+                def __init__(self, field):
+                    self.field = field
+
+                def capture(self, *args, **kwargs):
+                    result = lib.capture(*args, **kwargs)
+                    if result is not None:
+                        info, pixels = result
+                        value = getattr(info, self.field)
+                        setattr(info, self.field, value ^ 1)
+                    return result
+
+            for field in ("frame_number", "timestamp_us"):
+                mutation_check("direct-" + field.replace("_", "-"),
+                               lambda: direct_capture(WrongMetadata(field), handle, RGBA, 0, fw, fh),
+                               expected_error="direct producer metadata mismatch")
     finally:
         lib.close_(handle)
     return w, h
@@ -560,12 +751,10 @@ def boundary_probe(lib, guest, phase):
     """
     w, h = guest.show(phase=phase, boundary=True)
     reference = pattern(w, h, phase, True)
-    poll(lambda: True if get_guest_frame(w, h) == reference else None, 15,
-         "boundary chart guest bitmap differs from intended pattern")
+    require_guest_pattern(w, h, reference, f"boundary-{guest.token}")
     handle = lib.open()
     try:
         capture_layout(lib, handle, w, h)
-        wait_frame(lib, handle, w, h, (reference,))
         info, actual, _, direct_attempts = direct_capture(lib, handle, RGBA, 0, w, h)
         counts, largest = [0]*4, [0]*4
         columns = {}
@@ -596,12 +785,42 @@ def boundary_probe(lib, guest, phase):
         lib.close_(handle)
 
 
+def classify_dynamic_frame(pixels, patterns, w, h):
+    """Recognize only a whole known frame or one top/bottom legacy tear.
+
+    Non-boundary charts have an exact, constant blue byte unique to each
+    phase. There must be a single contiguous phase span, or exactly two
+    contiguous spans in row-major order (the boundary can cross one row).
+    No vertical split, disjoint rows, or stray other-phase pixels qualify.
+    Check ALL channels against the corresponding composite using the
+    unchanged strict pixel oracle and global error cap.
+    """
+    check(len(pixels) == w*h*4, "dynamic capture has the wrong length")
+    phase_blues = [bytes([p[2]]) for p in patterns]
+    check(len(phase_blues) == 2 and phase_blues[0] != phase_blues[1],
+          "dynamic phase markers must be distinct")
+    blue = pixels[2::4]
+    check(blue[:1] in phase_blues, "dynamic capture has an unknown initial blue value")
+    top = phase_blues.index(blue[:1])
+    other = 1-top
+    split = blue.find(phase_blues[other])
+    if split < 0:
+        bottom, split, expected = top, None, patterns[top]
+        check(blue == phase_blues[top]*(w*h), "dynamic frame has unknown blue values")
+    else:
+        bottom = other
+        check(blue == phase_blues[top]*split + phase_blues[bottom]*(w*h-split),
+              "dynamic capture has multiple phase boundaries or unknown blue values")
+        cut = split*4
+        expected = patterns[top][:cut] + patterns[bottom][cut:]
+    error = assert_pixels(pixels, expected, RGBA, False, w, h, "dynamic frame")
+    return top, bottom, split, error
+
+
 def identify_phase(pixels, patterns, w, h):
-    matches = [(index, pixel_error(pixels, p, RGBA, False, w, h)) for index, p in enumerate(patterns)]
-    matches = [(index, diff) for index, diff in matches if diff is not None]
-    check(len(matches) == 1, "dynamic capture is not exactly one whole known frame: corrupted, or torn. "
-          "The stock emulator's plain frame counter cannot show every torn frame (mx_internal.h)")
-    return matches[0]
+    top, _, split, error = classify_dynamic_frame(pixels, patterns, w, h)
+    check(split is None, "legacy tear is not one complete frame")
+    return top, error
 
 
 def check_frame_number(previous, current, previous_phase, current_phase):
@@ -645,21 +864,87 @@ def dynamic_capture(lib, guest):
     patterns = [pattern(w, h, n) for n in (0, 1)]
     handle = lib.open()
     numbers, phases, not_ready = [], [], 0
-    errors = []
-    try:
-        initial, initial_pixels = wait_frame(lib, handle, w, h, patterns)
+    errors, tears = [], 0
+    last_number = None
+    last_whole = None
+
+    def observe(info, pixels, measured):
+        nonlocal tears, last_number, last_whole
         try:
-            phase, _ = identify_phase(initial_pixels, patterns, w, h)
+            top, bottom, split, error = classify_dynamic_frame(pixels, patterns, w, h)
+            if last_number is not None:
+                # The stock counter is still required to be monotonic, even
+                # for a recognized tear. Only complete frames enter the
+                # phase-change and same-counter checks for complete content.
+                check_frame_number(last_number, info.frame_number, None, None)
+            last_number = info.frame_number
+            if split is not None:
+                tears += 1
+                name = f"dynamic-tear-{tears}-frame-{info.frame_number}.rgba"
+                (OUT / name).write_bytes(pixels)
+                record("legacy-frame-tear", frame=info.frame_number, timestamp=info.timestamp_us,
+                       width=w, height=h, top_phase=top, bottom_phase=bottom,
+                       split_row=split//w, split_column=split%w, split_pixel=split,
+                       changed_gradient_channels=error[0], gradient_error=error[1],
+                       count=tears, limit=MAX_LEGACY_TEARS, raw=name)
+                check(tears <= MAX_LEGACY_TEARS, "more than two legacy tears in one dynamic round")
+                return
+            if last_whole is not None:
+                previous_number, previous_phase = last_whole
+                check_frame_number(previous_number, info.frame_number, previous_phase, top)
+            last_whole = (info.frame_number, top)
+            if measured:
+                numbers.append(info.frame_number)
+                phases.append(top)
+                errors.append(error)
         except OracleFailure:
-            dynamic_failure(initial, initial_pixels, patterns, w, h)
+            dynamic_failure(info, pixels, patterns, w, h)
             raise
+
+    try:
+        # Startup synchronization still waits for the guest chart instead of
+        # judging an unrelated launch frame. Include both tear orientations
+        # in the marker gate so the first recognized torn chart is counted.
+        split = (h//2)*w*4
+        torn = patterns[0][:split] + patterns[1][split:]
+        reversed_torn = patterns[1][:split] + patterns[0][split:]
+        initial, initial_pixels = wait_frame(lib, handle, w, h, (*patterns, torn, reversed_torn))
+        observe(initial, initial_pixels, False)
         if MUTATE:
-            # Exercise the same predicates independently of later live frame
-            # acceptance, so an ordinary failure cannot suppress evidence
-            # about these deliberately incorrect values.
-            split = (h//2)*w*4
-            torn = patterns[0][:split] + patterns[1][split:]
-            mutation_check("torn-frame", lambda: identify_phase(torn, patterns, w, h))
+            # One exact horizontal split must be recognized, but never
+            # counted as a complete frame. Reject a second boundary, a
+            # vertical split, and a wrong channel even on a qualifying tear.
+            check(classify_dynamic_frame(torn, patterns, w, h) == (0, 1, (h//2)*w, (0, 0)),
+                  "two-phase half-frame was not recognized as a single tear")
+            check(classify_dynamic_frame(reversed_torn, patterns, w, h) == (1, 0, (h//2)*w, (0, 0)),
+                  "reverse half-frame was not recognized as a single tear")
+            mid_row = (h//2)*w + w//3
+            mid_row_tear = patterns[0][:mid_row*4] + patterns[1][mid_row*4:]
+            check(classify_dynamic_frame(mid_row_tear, patterns, w, h) == (0, 1, mid_row, (0, 0)),
+                  "one tear crossing a single row was not recognized")
+            mutation_check("torn-frame", lambda: identify_phase(torn, patterns, w, h),
+                           expected_error="legacy tear is not one complete frame")
+            quarter = (h//4)*w*4
+            two_splits = patterns[0][:quarter] + patterns[1][quarter:split] + patterns[0][split:]
+            half_row = (w//2)*4
+            vertical = b"".join(patterns[0][y*w*4:y*w*4+half_row] +
+                                patterns[1][y*w*4+half_row:(y+1)*w*4] for y in range(h))
+            damaged = bytearray(torn)
+            damaged[3] = 254
+            stray = torn[:-24] + patterns[0][-24:]
+            for name, invalid in (("two horizontal splits", two_splits), ("vertical split", vertical),
+                                  ("secondary six-pixel span", stray),
+                                  ("bad alpha in split frame", bytes(damaged))):
+                try:
+                    classify_dynamic_frame(invalid, patterns, w, h)
+                except OracleFailure:
+                    log(f"legacy tear oracle rejected {name}")
+                else:
+                    raise OracleFailure(f"legacy tear oracle accepted {name}")
+            record("legacy-tear-mutant", recognized=True, split_row=h//2,
+                   both_orientations=True, single_row_split=True, accepted_as_whole=False,
+                   rejected=["two horizontal splits", "vertical split", "secondary six-pixel span", "bad alpha"])
+            phase = last_whole[1] if last_whole is not None else 0
             mutation_check("frame-number", lambda: check_frame_number(
                 initial.frame_number, (initial.frame_number-1) & 0xffffffff, phase, phase))
         until = time.monotonic() + 8
@@ -668,23 +953,13 @@ def dynamic_capture(lib, guest):
             if result is None:
                 not_ready += 1
             else:
-                info, pixels = result
-                try:
-                    phase, error = identify_phase(pixels, patterns, w, h)
-                except OracleFailure:
-                    dynamic_failure(info, pixels, patterns, w, h)
-                    raise
-                errors.append(error)
-                if numbers:
-                    check_frame_number(numbers[-1], info.frame_number, phases[-1], phase)
-                numbers.append(info.frame_number)
-                phases.append(phase)
+                observe(*result, True)
             time.sleep(0.025)
         check(len(set(numbers)) >= 8 and len(phases) >= 40, "not enough successful distinct frames")
         changes = sum(a != b for a, b in zip(phases, phases[1:]))
         check(changes >= 6, "not enough actual pattern changes")
         record("moving-whole-frames", successful=len(phases), distinct_numbers=len(set(numbers)),
-               pattern_changes=changes, not_ready=not_ready, torn=0,
+               pattern_changes=changes, not_ready=not_ready, torn=tears,
                max_gradient_error=max(e[1] for e in errors), max_changed_channels=max(e[0] for e in errors))
     finally:
         lib.close_(handle)
@@ -1113,8 +1388,11 @@ def main():
         except OracleFailure as exc:
             if emu:
                 emu.assert_running(name)
-            failures.append(name)
-            record("failed-" + name, error=str(exc))
+            failure = ("environment-not-ready-" if isinstance(exc, EnvironmentNotReady) else "failed-") + name
+            failures.append(failure)
+            record(failure, error=str(exc))
+            if emu is not None and emu.proc.poll() is None:
+                guest_failure_diagnostics(failure)
             return None
         except (sp.SubprocessError, OSError):
             if emu:
@@ -1169,9 +1447,11 @@ def main():
         if MUTATE:
             check(set(REDS) == {"pixels-row", "pixels-channel", "pixels-solid", "pixels-alpha",
                                 "pixels-gradient", "input", "lifecycle", "torn-frame",
-                                "frame-number"}, f"missing mutant receipts: {REDS}")
-            raise SystemExit("Deliberately failing CI after all nine wrong-result mutations were detected")
-        check(len(SAMPLES) >= 8, "missing scenario receipts")
+                                "frame-number", "direct-frame-number", "direct-timestamp-us"},
+                  f"missing mutant receipts: {REDS}")
+            raise SystemExit("Deliberately failing CI after all eleven wrong-result mutations were detected")
+        check(sum(row["scenario"] not in ("guest-frame-stable", "legacy-frame-tear") for row in SAMPLES) >= 8,
+              "missing scenario receipts")
         log("ALL E2E CHECKS PASSED (stock emulator, legacy frame counter)")
     except BootFailure as exc:
         record("boot-failure", error=str(exc))

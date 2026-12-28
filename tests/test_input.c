@@ -101,6 +101,25 @@ static struct {
     test_flag ime_active; /* "ime status": the host input method is connected and a text field has the focus */
 } g_con;
 
+/* Capture each actual requested pause and the console command it follows,
+ * without replacing the production sleep or relying on host timer precision. */
+static struct {
+    int enabled, count;
+    int milliseconds[MAX_LINES], after_line[MAX_LINES];
+} g_pacing;
+
+void mx_test_keyboard_pacing_observe(int ms)
+{
+    if (!g_pacing.enabled) return;
+    if (g_pacing.count >= MAX_LINES) {
+        ++g_failures;
+        return;
+    }
+    int index = g_pacing.count++;
+    g_pacing.milliseconds[index] = ms;
+    g_pacing.after_line[index] = g_con.count;
+}
+
 /* MUTE_ALL: not even the greeting, as when the whole emulator process is stopped.
  * MUTE_LINES: the greeting, then nothing. */
 enum { MUTE_NONE = 0, MUTE_ALL = 1, MUTE_LINES = 2 };
@@ -442,12 +461,14 @@ static void test_key_and_text_commands(void)
     /* a few characters per command; spaces, tabs, line ends and '\' escaped */
     char buf[64];
     const char* p = "ab cd\\\n\te";
-    CHECK(mx_text_keyboard_command(buf, sizeof(buf), &p) > 0);
-    CHECK_STR(buf, "event text ab\\x20c");
-    CHECK(mx_text_keyboard_command(buf, sizeof(buf), &p) > 0);
-    CHECK_STR(buf, "event text d\\\\\\n\\x09");
-    CHECK(mx_text_keyboard_command(buf, sizeof(buf), &p) > 0);
-    CHECK_STR(buf, "event text e");
+    static const char* const escaped[] = {
+        "event text a", "event text b", "event text \\x20", "event text c",
+        "event text d", "event text \\\\", "event text \\n", "event text \\x09", "event text e"
+    };
+    for (size_t i = 0; i < sizeof(escaped) / sizeof(*escaped); ++i) {
+        CHECK(mx_text_keyboard_command(buf, sizeof(buf), &p) > 0);
+        CHECK_STR(buf, escaped[i]);
+    }
     CHECK_EQ(mx_text_keyboard_command(buf, sizeof(buf), &p), 0);
     p = "abcd";
     CHECK_EQ(mx_text_keyboard_command(buf, 12, &p), -1);
@@ -543,30 +564,47 @@ static void test_keys_and_text_old_emulator(void)
     CHECK_EQ(modavd_key(h, 0, 0, 1), MODAVD_E_INVALID);
     CHECK_EQ(g_con.count, 4);
 
-    /* no text field: ASCII goes to the keyboard in small bursts, other text nowhere */
+    /* No text field: each ASCII character is one acknowledged console command
+     * followed by the measured 8 ms pause, including the final character.
+     * Independent literals ensure an accidental change to the constants or
+     * loop is not silently accepted by recomputing the oracle from them. */
+    memset(&g_pacing, 0, sizeof(g_pacing));
+    g_pacing.enabled = 1;
     CHECK_EQ(modavd_input_text(h, "hello you"), MODAVD_OK);
+    g_pacing.enabled = 0;
     CHECK_STR(g_con.lines[4], "ime status");
-    CHECK_STR(g_con.lines[5], "event text hell");
-    CHECK_STR(g_con.lines[6], "event text o\\x20yo");
-    CHECK_STR(g_con.lines[7], "event text u");
+    static const char* const typed[] = {
+        "event text h", "event text e", "event text l", "event text l",
+        "event text o", "event text \\x20", "event text y", "event text o", "event text u"
+    };
+    CHECK_EQ(g_pacing.count, 9);
+    for (int i = 0; i < 9; ++i) {
+        CHECK_STR(g_con.lines[5 + i], typed[i]);
+        CHECK_EQ(g_pacing.milliseconds[i], 8);
+        CHECK_EQ(g_pacing.after_line[i], 6 + i);
+    }
     CHECK_EQ(modavd_input_text(h, "\xe4\xb8\xad"), MODAVD_E_UNSUPPORTED);
-    CHECK_STR(g_con.lines[8], "ime status");
-    CHECK_EQ(g_con.count, 9);
+    CHECK_STR(g_con.lines[14], "ime status");
+    CHECK_EQ(g_con.count, 15);
     CHECK_EQ(modavd_input_text(h, "a\x01"), MODAVD_E_INVALID);
     CHECK_EQ(modavd_input_text(h, NULL), MODAVD_E_INVALID);
     CHECK_EQ(modavd_input_text(h, ""), MODAVD_OK);
-    CHECK_EQ(g_con.count, 9);
+    CHECK_EQ(g_con.count, 15);
 
-    /* a text field has the focus: the input method takes the text and the editing keys */
+    /* IME handles a focusable text field as before, with no keyboard pacing. */
     g_con.ime_active = 1;
+    memset(&g_pacing, 0, sizeof(g_pacing));
+    g_pacing.enabled = 1;
     CHECK_EQ(modavd_input_text(h, "\xe4\xb8\xad a\nb"), MODAVD_OK);
-    CHECK_STR(g_con.lines[10], "ime commit \xe4\xb8\xad a");
-    CHECK_STR(g_con.lines[11], "ime key 66");
-    CHECK_STR(g_con.lines[12], "ime commit b");
+    g_pacing.enabled = 0;
+    CHECK_EQ(g_pacing.count, 0);
+    CHECK_STR(g_con.lines[16], "ime commit \xe4\xb8\xad a");
+    CHECK_STR(g_con.lines[17], "ime key 66");
+    CHECK_STR(g_con.lines[18], "ime commit b");
     CHECK_EQ(modavd_key(h, 0, 67, 1), MODAVD_OK);
-    CHECK_STR(g_con.lines[14], "ime key 67");
+    CHECK_STR(g_con.lines[20], "ime key 67");
     CHECK_EQ(modavd_key(h, 0, 67, 0), MODAVD_OK);
-    CHECK_EQ(g_con.count, 16); /* the release asked for the status and sent nothing */
+    CHECK_EQ(g_con.count, 22); /* the release asked for the status and sent nothing */
 
     modavd_close(h);
     fake_frame_destroy(&f);
@@ -704,12 +742,20 @@ static void test_refused_text_is_not_logged(void)
     if (!h) {
         return;
     }
+    CHECK(modavd_capabilities(h) & MODAVD_CAP_TEXT); /* establish auth and probe before counting send commands */
     g_log[0] = '\0';
     modavd_set_log(log_sink, NULL);
     g_con.refuse = 1;
+    int count_before = g_con.count;
+    memset(&g_pacing, 0, sizeof(g_pacing));
+    g_pacing.enabled = 1;
     CHECK_EQ(modavd_input_text(h, "hunter2"), MODAVD_E_IO);
-    CHECK_STR(g_con.lines[g_con.count - 1], "event text hunt");
+    g_pacing.enabled = 0;
+    CHECK_STR(g_con.lines[g_con.count - 1], "event text h");
+    CHECK_EQ(g_con.count, count_before + 2); /* status plus the first unsuccessful character */
+    CHECK_EQ(g_pacing.count, 0); /* no pause or later character after a refusal */
     CHECK(strstr(g_log, "event text -> KO") != NULL);
+    CHECK(strstr(g_log, "event text h") == NULL);
     g_con.ime_active = 1;
     CHECK_EQ(modavd_input_text(h, "hunter2"), MODAVD_E_IO);
     CHECK_STR(g_con.lines[g_con.count - 1], "ime commit hunter2");

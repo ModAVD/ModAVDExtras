@@ -52,7 +52,7 @@ PY
 done
 tools="$ANDROID_HOME/build-tools/35.0.0"
 jar="$ANDROID_HOME/platforms/android-35/android.jar"
-javac --release 8 -classpath "$jar" -d "$out/classes" tests/emulator/Probe.java
+javac --release 8 -classpath "$jar" -d "$out/classes" tests/emulator/Probe.java tests/emulator/KeyboardProbe.java
 mapfile -t classes < <(find "$out/classes" -name '*.class')
 "$tools/d8" --lib "$jar" --min-api 23 --output "$out/dex" "${classes[@]}"
 "$tools/aapt2" link -I "$jar" --manifest tests/emulator/AndroidManifest.xml -o "$out/base.apk"
