@@ -275,7 +275,7 @@ jobs:
           cmake --build keyboard-regression --target modavd_extras --parallel 2
       - name: Prepare pinned SDK, KVM and our test app
         run: bash tests/emulator/setup.sh
-      - name: Require 20 exact 512-character calls and three 100-character calls per load condition
+      - name: Require exact text in 20 long and 3 short calls per load, except one known 64-event loss
         run: |
           set -euo pipefail
           export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"

@@ -58,7 +58,13 @@ def command(*args, **kwargs):
 
 
 def adb(*args):
-    return command("adb", "-s", SERIAL, *args)
+    try:
+        return command("adb", "-s", SERIAL, *args)
+    except sp.CalledProcessError as exc:
+        record("adb-failure", command=list(args), returncode=exc.returncode,
+               stderr=exc.stderr.decode(errors="replace")[-2000:],
+               stdout=exc.stdout.decode(errors="replace")[-500:])
+        raise
 
 
 def log(message):
@@ -378,53 +384,62 @@ def stable_guest_snapshot(w, h, label):
     """Independent environment gate: boot animation over, no covering window,
     and three consecutive *identical* Android screenshots. Do NOT compare the
     expected test image while waiting; a stable wrong image is a real failure.
-    Invalid raw screenshot headers/lengths also fail immediately.
+    Invalid raw screenshot headers/lengths also fail immediately. A failing adb
+    command counts as not ready and starts the three over, within the same 90 s.
     """
     deadline = time.monotonic() + 90
     previous = None
     stable = 0
     attempts = 0
+    adb_failures = 0
     last_windows = ""
     last_frame = None
     reason = "boot/focus precondition has not been checked"
     while time.monotonic() < deadline:
         attempts += 1
-        boot = adb("shell", "getprop", "sys.boot_completed").strip()
-        animation = adb("shell", "getprop", "init.svc.bootanim").strip()
-        animation_exit = adb("shell", "getprop", "service.bootanim.exit").strip()
-        last_windows = adb("shell", "dumpsys", "window").decode(errors="replace")
-        clear, focus = focused_clear_window(last_windows)
-        if boot != b"1" or not (animation == b"stopped" or (not animation and animation_exit == b"1")):
-            reason = f"boot/animation not ready: boot={boot!r}, animation={animation!r}, exit={animation_exit!r}"
-            stable, previous = 0, None
-        elif not clear:
-            reason = focus
-            stable, previous = 0, None
-        else:
-            last_frame = get_guest_frame(w, h)
-            stable = stable+1 if previous == last_frame else 1
-            previous = last_frame
-            reason = f"consecutive identical frames={stable}/3"
-            if stable == 3:
-                # The exact final screenshot must still be surrounded by the
-                # same focused unoccluded Activity, not a window transition.
-                last_windows = adb("shell", "dumpsys", "window").decode(errors="replace")
-                clear, focus = focused_clear_window(last_windows)
-                if clear:
-                    record("guest-frame-stable", capture_label=label, width=w, height=h,
-                           focus=focus, boot_animation=animation.decode(),
-                           identical_frames=3, attempts=attempts,
-                           guest_rgba_sha256=hashlib.sha256(last_frame).hexdigest())
-                    return last_frame, last_windows
+        try:
+            boot = adb("shell", "getprop", "sys.boot_completed").strip()
+            animation = adb("shell", "getprop", "init.svc.bootanim").strip()
+            animation_exit = adb("shell", "getprop", "service.bootanim.exit").strip()
+            last_windows = adb("shell", "dumpsys", "window").decode(errors="replace")
+            clear, focus = focused_clear_window(last_windows)
+            if boot != b"1" or not (animation == b"stopped" or (not animation and animation_exit == b"1")):
+                reason = f"boot/animation not ready: boot={boot!r}, animation={animation!r}, exit={animation_exit!r}"
+                stable, previous = 0, None
+            elif not clear:
                 reason = focus
                 stable, previous = 0, None
+            else:
+                last_frame = get_guest_frame(w, h)
+                stable = stable+1 if previous == last_frame else 1
+                previous = last_frame
+                reason = f"consecutive identical frames={stable}/3"
+                if stable == 3:
+                    # The exact final screenshot must still be surrounded by the
+                    # same focused unoccluded Activity, not a window transition.
+                    last_windows = adb("shell", "dumpsys", "window").decode(errors="replace")
+                    clear, focus = focused_clear_window(last_windows)
+                    if clear:
+                        record("guest-frame-stable", capture_label=label, width=w, height=h,
+                               focus=focus, boot_animation=animation.decode(),
+                               identical_frames=3, attempts=attempts, adb_failures=adb_failures,
+                               guest_rgba_sha256=hashlib.sha256(last_frame).hexdigest())
+                        return last_frame, last_windows
+                    reason = focus
+                    stable, previous = 0, None
+        except sp.CalledProcessError as exc:
+            # Only waiting may survive a broken adb; adb() has kept its stderr.
+            adb_failures += 1
+            reason = f"adb failed: {exc}"
+            stable, previous = 0, None
         if attempts == 1 or attempts % 5 == 0:
             log(f"{label}: environment precondition: {reason}")
         time.sleep(0.25)
     (OUT / f"{label}-unstable-windows.txt").write_text(last_windows)
     if last_frame is not None:
         save_rgba_png(OUT / f"{label}-unstable-last.png", last_frame, w, h)
-    raise EnvironmentNotReady(f"environment not ready: {label}: {reason}; attempts={attempts}")
+    raise EnvironmentNotReady(f"environment not ready: {label}: {reason}; attempts={attempts}, "
+                              f"adb failed in {adb_failures} of them")
 
 
 def settle_for_touch(guest, w, h, phase=0):
@@ -1348,9 +1363,11 @@ class Emulator:
             if self.proc.poll() is not None:
                 raise BootFailure(f"emulator exited {self.proc.returncode} before Android boot")
             try:
-                return True if adb("shell", "getprop", "sys.boot_completed").strip() == b"1" else None
+                # Not adb(): the device can be absent while the official
+                # emulator starts, and each of those is not worth a receipt.
+                return True if command("adb", "-s", SERIAL, "shell", "getprop",
+                                       "sys.boot_completed").strip() == b"1" else None
             except sp.CalledProcessError:
-                # The device can be absent while the official emulator starts.
                 return None
         try:
             poll(booted, 420, "Android boot timeout")
@@ -1489,7 +1506,7 @@ def main():
                                 "frame-number", "direct-frame-number", "direct-timestamp-us"},
                   f"missing mutant receipts: {REDS}")
             raise SystemExit("Deliberately failing CI after all eleven wrong-result mutations were detected")
-        check(sum(row["scenario"] not in ("guest-frame-stable", "legacy-frame-tear") for row in SAMPLES) >= 8,
+        check(sum(row["scenario"] not in ("guest-frame-stable", "legacy-frame-tear", "adb-failure") for row in SAMPLES) >= 8,
               "missing scenario receipts")
         log("ALL E2E CHECKS PASSED (stock emulator, legacy frame counter)")
     except BootFailure as exc:

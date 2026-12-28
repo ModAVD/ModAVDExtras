@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import json
+from pathlib import Path
 import unittest
 
-from keyboard_timing import timing_summary
+from keyboard_timing import exact_failure, key_events, known_buffer_loss, timing_summary
 
 TEXT = "".join(f"{n:03d}/" for n in range(32))
 
@@ -57,6 +59,85 @@ class TimingSummary(unittest.TestCase):
     def test_times_must_match_the_text(self):
         with self.assertRaises(ValueError):
             timing_summary("ab", "ab", [1], [1, 2])
+
+
+def sample(*missing, stall=0, **changes):
+    """A row and its kernel times; missing are ranges cut out of TEXT, and the
+    kernel stamps everything after the first of them stall ms later."""
+    gone = {i for part in missing for i in part}
+    kept = [i for i in range(len(TEXT)) if i not in gone]
+    events = [8*i + (stall if missing and i > missing[0][0] else 0) for i in kept]
+    row = {"sample": 0, "length": len(TEXT), "loaded": False, "rc": 0, "exact": False,
+           "downs": len(kept), "ups": len(kept), "pressed": 0, "anomalies": 0,
+           "expected": TEXT, "actual": "".join(TEXT[i] for i in kept)}
+    row.update(changes)
+    return row, events
+
+
+class KnownBufferLoss(unittest.TestCase):
+    def known(self, row, events, mode="require-exact"):
+        return known_buffer_loss(mode, row, events, 8)
+
+    def real(self):
+        row = json.loads(Path(__file__).with_name("known_loss.json").read_text(encoding="utf-8"))
+        return row, row["event_ms"]
+
+    def test_the_recorded_loss(self):
+        found = self.known(*self.real())
+        self.assertEqual((found["expected_at"], found["missing"], found["events"]), (68, "017@018Q019@0", 64))
+        self.assertEqual((found["kernel_gap_ms"], found["kernel_gap_beyond_missing_ms"]), (114, 2))
+
+    def test_only_at_the_shipping_pace(self):
+        for mode in ("old-gap", "measure"):
+            self.assertIsNone(self.known(*self.real(), mode=mode))
+
+    def test_events_of_a_us_keyboard(self):
+        self.assertEqual(key_events("a1 /'\n\t"), 7*4)
+        self.assertEqual(key_events('A@"?_'), 5*8)
+        with self.assertRaises(ValueError):
+            key_events("\u00e9")
+
+    def test_sixteen_plain_characters(self):
+        self.assertEqual(self.known(*sample(range(41, 57)))["events"], 64)
+
+    def test_other_sizes(self):
+        # Every key is a multiple of four events, so 60 and 68 are the nearest
+        # to 64 that can happen; 128 is two buffers in a row.
+        for count in (15, 17, 32):
+            self.assertIsNone(self.known(*sample(range(41, 41+count))), count)
+
+    def test_two_holes(self):
+        self.assertIsNone(self.known(*sample(range(41, 49), range(80, 88))))
+
+    def test_kernel_times(self):
+        self.assertIsNotNone(self.known(*sample(range(41, 57), stall=16)))
+        self.assertIsNone(self.known(*sample(range(41, 57), stall=17)))
+        self.assertIsNone(self.known(*sample(range(41, 57), stall=-17)))
+
+    def test_ends_have_no_gap_to_check(self):
+        self.assertIsNone(self.known(*sample(range(0, 16))))
+        self.assertIsNone(self.known(*sample(range(112, 128))))
+
+    def test_other_faults(self):
+        good, events = sample(range(41, 57))
+        text = good["actual"]
+        for changes in ({"rc": -6}, {"pressed": 1}, {"anomalies": 1}, {"ups": good["ups"]-1},
+                        {"actual": text[:10] + "x" + text[11:]},
+                        {"actual": text[:9] + text[10] + text[9] + text[11:]}):
+            self.assertIsNone(self.known({**good, **changes}, events), changes)
+        extra = {**good, "actual": TEXT + "0"}
+        self.assertIsNone(self.known(extra, [8*i for i in range(len(TEXT)+1)]))
+
+    def test_one_per_job(self):
+        row, events = sample(range(41, 57))
+        lost = {**row, "known_guest_buffer_loss": self.known(row, events)}
+        fine = {**row, "exact": True, "known_guest_buffer_loss": None}
+        unknown = {**row, "known_guest_buffer_loss": None}
+        self.assertIsNone(exact_failure([fine, fine]))
+        self.assertIsNone(exact_failure([fine, lost]))
+        self.assertIn("2 known", exact_failure([lost, fine, {**lost, "loaded": True, "length": 100}]))
+        self.assertIn("lost or corrupted", exact_failure([fine, unknown]))
+        self.assertIn("lost or corrupted", exact_failure([lost, unknown]))
 
 
 if __name__ == "__main__":

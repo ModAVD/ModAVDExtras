@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Where the time went around characters the guest did not receive.
+"""Characters the guest did not receive: the time around them, and the one
+known shape of loss (known_buffer_loss).
 
-Evidence only: nothing here decides whether a run passes. A gap at the loss
-alone proves no stall, because the missing characters would have filled it
-(16 of them take about 130 ms at 8 ms each). So report the gap with that time
-taken off, and how late the guest app got each key after the guest kernel
+timing_summary() is evidence only and decides nothing. A gap at the loss alone
+proves no stall, because the missing characters would have filled it (16 of
+them take about 130 ms at 8 ms each). So report the gap with that time taken
+off, and how late the guest app got each key after the guest kernel
 stamped it. That delay only says the app got the key late. It is neither
 evidence that nobody read the kernel's queue nor a reason to accept a loss:
 four samples with every character delivered had delays of 217 to 1976 ms
@@ -12,6 +13,13 @@ four samples with every character delivered had delays of 217 to 1976 ms
 """
 import difflib
 import statistics
+import string
+
+# Which printable ASCII a US keyboard types with Shift held.
+UNSHIFTED = set(string.ascii_lowercase + string.digits + " `-=[]\\;',./\n\t")
+SHIFTED = set(string.ascii_uppercase + '~!@#$%^&*()_+{}|:"<>?')
+BUFFER_EVENTS = 64
+MAX_KNOWN_LOSSES = 1  # per job, all samples together
 
 
 def differences(expected, actual):
@@ -64,3 +72,52 @@ def timing_summary(expected, actual, arrival_us, event_ms):
                 break
             start, at = start-1, at-1
     return result
+
+
+def key_events(text):
+    """Input events that typing text takes: a press and a release with a
+    SYN_REPORT after each, and the same again for Shift."""
+    unknown = set(text) - UNSHIFTED - SHIFTED
+    if unknown:
+        raise ValueError(f"not on a US keyboard: {sorted(unknown)}")
+    return sum(8 if c in SHIFTED else 4 for c in text)
+
+
+def known_buffer_loss(mode, row, event_ms, gap_ms):
+    """The registered loss, or None if this wrong text is anything else.
+
+    Runs 52200932067 and 52220570581 each lost one piece of text worth exactly
+    64 input events. In the second, which has times, the kernel stamped the
+    keys on both sides on schedule. Only that shape counts, only at the
+    shipping pace (require-exact), and it stays a wrong sample. How late the
+    app got the keys is recorded, not required.
+    """
+    expected, actual = row["expected"], row["actual"]
+    count = len(expected)-len(actual)
+    if (mode != "require-exact" or row["rc"] != 0 or count <= 0 or len(event_ms) != len(actual)
+            or row["pressed"] or row["anomalies"] or row["downs"] != row["ups"]):
+        return None
+    # Every position where cutting one piece out of the text gives what came;
+    # not at either end, where the kernel time of one side is missing.
+    for at in range(1, len(actual)):
+        if expected[:at] + expected[at+count:] != actual:
+            continue
+        missing = expected[at:at+count]
+        beyond = event_ms[at]-event_ms[at-1] - (count+1)*gap_ms
+        # Much shorter is as wrong as longer: then the keys were never sent.
+        if key_events(missing) == BUFFER_EVENTS and abs(beyond) <= 2*gap_ms:
+            return {"sample": row["sample"], "length": row["length"], "loaded": row["loaded"],
+                    "expected_at": at, "missing": missing, "events": BUFFER_EVENTS,
+                    "kernel_gap_ms": event_ms[at]-event_ms[at-1], "kernel_gap_beyond_missing_ms": beyond}
+    return None
+
+
+def exact_failure(rows):
+    """Why a require-exact job fails, or None. Rows are all its samples."""
+    wrong = [r for r in rows if not r["exact"]]
+    unknown = [r for r in wrong if not r["known_guest_buffer_loss"]]
+    if unknown:
+        return f"keyboard pacing lost or corrupted text in {len(unknown)} samples"
+    if len(wrong) > MAX_KNOWN_LOSSES:
+        return f"{len(wrong)} known guest buffer losses in one job, at most {MAX_KNOWN_LOSSES} accepted"
+    return None

@@ -141,11 +141,15 @@ int mx_touch_command(char* buf, size_t cap, int action, int contact, int ax, int
 #define MX_KEYBOARD_GAP_MS MX_MEASURE_KEYBOARD_GAP_MS
 #else
 #define MX_KEYBOARD_CHUNK 1  /* characters per "event text" */
-/* The guest virtio-input receive ring has about 64 event slots. An ordinary
- * character press/release consumes four (two key events and two SYN_REPORTs);
- * at 8 ms per character a free ring can absorb roughly 128 ms of a guest
- * stall. Modifiers consume more slots, an already busy ring has less room,
- * and longer stalls can still lose keys. The delay is not a delivery ACK. */
+/* An ordinary character is four input events in the guest (press and release,
+ * a SYN_REPORT after each), one typed with Shift is eight. Seen in CI on the
+ * official emulator with these values: two recorded losses, each one piece of
+ * exactly 64 events. One of them has times: the guest kernel received the keys
+ * around the loss on schedule, and the app got them late.
+ * Inferred, not proven: the guest's reader fell behind, and a full 64-event
+ * buffer between the kernel and that reader was thrown away. At 8 ms per
+ * character that is about 128 ms without reading, less with Shift, so a longer
+ * stall can still lose keys. The delay is not a delivery ACK. */
 #define MX_KEYBOARD_GAP_MS 8
 #endif
 #define MX_COMMIT_CHUNK 480  /* bytes of text per "ime commit" */
