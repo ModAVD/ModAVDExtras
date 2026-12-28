@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Run only on the ephemeral GitHub-hosted Linux runner. Public API via ctypes."""
+import contextlib
 import ctypes as C
 import functools
 import hashlib
@@ -306,6 +307,82 @@ def save_rgba_png(path, pixels, w, h):
     path.write_bytes(b"\x89PNG\r\n\x1a\n" +
                      chunk(b"IHDR", struct.pack(">2I5B", w, h, 8, 6, 0, 0, 0)) +
                      chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+def edge_failure_input_diagnostics(label):
+    """Snapshot the dispatcher's state/logs on the disposable CI guest.
+
+    Do this before closing the failed edge's library handle. The bounded
+    logcat tail includes navigation/launcher/system input tags without guessing
+    which implementation pilfered a pointer. No Android settings are written.
+    """
+    for name, args in (
+            ("input.txt", ("shell", "dumpsys", "input")),
+            ("input-window.txt", ("shell", "dumpsys", "window")),
+            ("input-logcat.log", ("logcat", "-d", "-v", "threadtime", "-b", "main",
+                                  "-b", "system", "-b", "events", "-t", "2000"))):
+        try:
+            (OUT / f"{label}-{name}").write_bytes(adb(*args))
+        except (sp.SubprocessError, OSError) as exc:
+            log(f"{label}: {name} diagnostic unavailable: {exc}")
+    # Read only the relevant settings; null means not set on this image.
+    settings = {}
+    for key in ("navigation_mode", "long_press_timeout", "assist_long_press_home_enabled",
+                "assist_touch_gesture_enabled"):
+        try:
+            settings[key] = adb("shell", "settings", "get", "secure", key).decode(errors="replace").strip()
+        except (sp.SubprocessError, OSError) as exc:
+            settings[key] = f"unavailable: {exc}"
+    try:
+        (OUT / f"{label}-input-settings.json").write_text(json.dumps(settings, indent=2)+"\n")
+    except OSError as exc:
+        log(f"{label}: input settings diagnostic unavailable: {exc}")
+
+
+@contextlib.contextmanager
+def trace_edge_kernel_input():
+    """Best-effort read-only getevent evidence for our eight synthetic taps.
+
+    No root or permissions changes. Failure to open the input device is a
+    diagnostic limitation, not permission to accept a wrong touch result.
+    Stop this one ADB stream at the end of the edge group.
+    """
+    try:
+        (OUT / "edge-input-devices.txt").write_bytes(adb("shell", "getevent", "-lp"))
+    except (sp.SubprocessError, OSError) as exc:
+        log(f"edge device list unavailable: {exc}")
+    try:
+        output = (OUT / "edge-kernel-input.log").open("wb")
+    except OSError as exc:
+        log(f"edge kernel input log unavailable: {exc}")
+        yield
+        return
+    with output:
+        try:
+            proc = sp.Popen(["adb", "-s", SERIAL, "shell", "getevent", "-lt"],
+                            stdout=output, stderr=sp.STDOUT)
+        except OSError as exc:
+            log(f"edge kernel input stream unavailable: {exc}")
+            yield
+            return
+        try:
+            yield
+        finally:
+            early_exit = proc.poll()
+            if early_exit is not None:
+                log(f"edge kernel input stream exited before cleanup: rc={early_exit}")
+            else:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=10)
+                except sp.TimeoutExpired:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=10)
+                    except (sp.SubprocessError, OSError) as exc:
+                        log(f"edge kernel input stream cleanup: {exc}")
+                except OSError as exc:
+                    log(f"edge kernel input stream cleanup: {exc}")
 
 
 def guest_failure_diagnostics(label):
@@ -1152,6 +1229,18 @@ def input_check(lib, guest):
         lib.close_(handle)
 
 
+def edge_api_call(trace, name, fn, *args):
+    # Count actual public API calls separately from the kernel trace, which
+    # can establish whether/how often the tracking-id release reached Android.
+    call = {"api": name, "host_start_ns": time.monotonic_ns()}
+    trace["calls"].append(call)
+    try:
+        call["rc"] = fn(*args)
+        return call["rc"]
+    finally:
+        call["host_end_ns"] = time.monotonic_ns()
+
+
 def edge_check(lib, guest, index):
     # Independent points so a system-gesture failure cannot mask the rest.
     w, h = guest.show()
@@ -1164,21 +1253,37 @@ def edge_check(lib, guest, index):
     x, y = points[index]
     handle = lib.open()
     cursor = [0]
+    trace = {"index": index, "guest_token": guest.token, "point": [x,y],
+             "host_clock": "monotonic_ns", "calls": []}
     try:
         capture_layout(lib, handle, w, h)
-        check(lib.touch_down_(handle, 0, 0, x, y, 512) == OK, f"edge down {x},{y}")
+        check(edge_api_call(trace, "down", lib.touch_down_, handle, 0, 0, x, y, 512) == OK, f"edge down {x},{y}")
         down = next_event(guest, "T", cursor, lambda e: e[0] in (0, 1, 3, 5, 6), "edge down")
+        trace["host_down_observed_ns"] = time.monotonic_ns()
+        trace["guest_down"] = down
         check(down[0] == 0 and len(down[2]) == 1, f"wrong edge event {down}")
         pointer = down[1]
         ax, ay, pressure = down[2][pointer]
         check(abs(ax-x) <= 0.25 and abs(ay-y) <= 0.25 and abs(pressure-0.5) <= 0.03,
               f"edge {index}: received {(ax,ay,pressure)}, expected {(x,y,0.5)}")
-        check(lib.touch_up_(handle, 0, 0) == OK, f"edge up {x},{y}")
+        check(edge_api_call(trace, "up", lib.touch_up_, handle, 0, 0) == OK, f"edge up {x},{y}")
         up = next_event(guest, "T", cursor, lambda e: e[0] in (0, 1, 3, 5, 6), "edge up")
+        trace["host_up_observed_ns"] = time.monotonic_ns()
+        trace["guest_up"] = up
         check(up[0] == 1 and up[1] == pointer and len(up[2]) == 1, f"wrong edge up {up}")
         record("edge-point", index=index, expected=[x,y,0.5], received=[ax,ay,pressure], all_released=True)
+    except OracleFailure:
+        edge_failure_input_diagnostics(f"failed-edge-{index}")
+        raise
     finally:
-        lib.close_(handle)
+        # Keep the timestamps for successful and failing taps; do not make
+        # any extra ADB request between down and up, or retry either call.
+        try:
+            (OUT / f"edge-api-{index}.json").write_text(json.dumps(trace, indent=2)+"\n")
+        except OSError as exc:
+            log(f"edge {index}: API trace unavailable: {exc}")
+        finally:
+            lib.close_(handle)
 
 
 def text_check(lib, guest, which):
@@ -1465,8 +1570,9 @@ def main():
         case("landscape-size", lambda: check((lw,lh) == (h,w), "landscape did not swap dimensions"))
         case("landscape-pixels", lambda: static_capture(lib, guest, phase=1, landscape=True, geometry=(lw,lh)))
         case("input", lambda: input_check(lib, guest))
-        for index in range(8):
-            case(f"edge-{index}", lambda: edge_check(lib, guest, index))
+        with trace_edge_kernel_input():
+            for index in range(8):
+                case(f"edge-{index}", lambda: edge_check(lib, guest, index))
         case("text-all-ascii", lambda: text_check(lib, guest, "alphabet"))
         case("text-long-ascii", lambda: text_check(lib, guest, "long"))
         case("key-controls", lambda: text_check(lib, guest, "controls"))

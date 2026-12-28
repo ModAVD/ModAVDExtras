@@ -286,6 +286,7 @@ def main():
     log(f"PACING POINT chunk={args.chunk} gap_ms={args.gap} mode={args.mode}")
     emu = Emulator("extras-small", "keyboard-pacing")
     summaries = []
+    load_precondition_error = None
     completion = None
     try:
         emu.boot()
@@ -296,11 +297,23 @@ def main():
         # Keep every idle sample, followed by every loaded sample; allow the
         # negative a longer bounded warmup for actual CPU availability.
         for loaded in (False, True):
-            guest = KeyboardGuest(loaded, warmup_attempts=80 if args.mode == "old-gap" else 20)
+            # Keep completed idle receipts if the loaded environment cannot
+            # be established. Only defer these pre-send environment errors;
+            # failures of the actual measured values still go through their
+            # ordinary result checks. No loaded payload is sent on failure.
+            try:
+                guest = KeyboardGuest(loaded, warmup_attempts=80 if args.mode == "old-gap" else 20)
+            except EnvironmentNotReady as exc:
+                load_precondition_error = str(exc)
+                break
             handle = lib.open()
             try:
                 if loaded:
-                    guest.wait_for_load("before-first-send")
+                    try:
+                        guest.wait_for_load("before-first-send")
+                    except EnvironmentNotReady as exc:
+                        load_precondition_error = str(exc)
+                        break
                 rows = [measure_one(lib, handle, guest, completion, sample, 512, args.mode, args.gap)
                         for sample in range(20)]
                 summaries.append(summarize(rows, loaded, 512))
@@ -310,6 +323,38 @@ def main():
                     summaries.append(summarize(short, loaded, 100))
             finally:
                 lib.close_(handle)
+        # Persist the measured verdict before collecting shutdown diagnostics, so
+        # a later cleanup problem cannot erase already observed text evidence.
+        invalid_load = load_environment_failures(RECEIPTS)
+        load_errors = []
+        if load_precondition_error:
+            load_errors.append(load_precondition_error)
+        if invalid_load:
+            load_errors.append(f"environment-not-ready-load: {len(invalid_load)} samples did not meet the requested CPU load")
+        load_error = "; ".join(load_errors) if load_errors else None
+        # Incomplete groups can contain genuine text failures from the already
+        # completed idle work. Decide from all actual, valid-load receipts before
+        # the complete-group assertion, so a failed load precondition cannot
+        # hide either an unregistered error or the old-pacing negative result.
+        valid_rows = [r for r in RECEIPTS if r["load_valid"]]
+        failure = exact_failure(valid_rows) if args.mode == "require-exact" else None
+        reproduced = any(r["rc"] == OK and not r["text_exact"] for r in valid_rows) if args.mode == "old-gap" else None
+        summary = {"chunk":args.chunk, "gap_ms":args.gap, "mode":args.mode, "groups":summaries,
+                   "environment_load_error":load_error, "load_precondition_error":load_precondition_error,
+                   "environment_load_failures":invalid_load, "valid_text_failure":failure,
+                   "old_gap_reproduced":reproduced}
+        (OUT / "pacing-summary.json").write_text(json.dumps(summary, indent=2)+"\n")
+        report_lines = []
+        if load_error:
+            report_lines.append(load_error + (" " + json.dumps(invalid_load, sort_keys=True) if invalid_load else ""))
+        if failure:
+            report_lines.append("text-value-failure: " + failure)
+        if reproduced:
+            report_lines.append("old-gap reproduction recorded in a valid sample")
+        for line in report_lines:
+            log(line)
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as step_summary:
+                step_summary.write(f"- `{line}`\n")
         (OUT / "keyboard-guest.log").write_bytes(adb("logcat", "-d", "-s", "ExtrasKeyboard:I", "-v", "raw"))
         completion.close()
         completion = None
@@ -318,38 +363,27 @@ def main():
         if completion is not None:
             completion.close()
         emu.cleanup()
-    summary = {"chunk":args.chunk, "gap_ms":args.gap, "mode":args.mode, "groups":summaries}
-    (OUT / "pacing-summary.json").write_text(json.dumps(summary, indent=2)+"\n")
-    invalid_load = load_environment_failures(RECEIPTS)
-    load_error = None
-    if invalid_load:
-        load_error = f"environment-not-ready-load: {len(invalid_load)} samples did not meet the requested CPU load"
-        line = load_error + " " + json.dumps(invalid_load, sort_keys=True)
-        log(line)
-        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as step_summary:
-            step_summary.write(f"- `{line}`\n")
     if args.mode == "old-gap":
         # One genuine wrong guest receipt with a valid idle OR loaded sample
-        # disproves the old pacing. Keep the actual counts for both conditions;
-        # do not count a load-precondition failure as the expected negative.
-        reproduced = any(g["valid_load_loss_samples"] > 0 for g in summaries)
+        # disproves the old pacing. A later load failure must not hide this;
+        # a load failure alone still cannot count as the expected negative.
         if not reproduced and load_error:
             raise EnvironmentNotReady(load_error + "; no valid sample reproduced loss")
         check(reproduced, "old-gap negative control did not reproduce loss in a valid sample")
-        raise SystemExit("EXPECTED NEGATIVE: old 4 ms pacing returned OK with wrong guest text in a valid sample")
+        message = "EXPECTED NEGATIVE: old 4 ms pacing returned OK with wrong guest text in a valid sample"
+        raise SystemExit(message + ("; " + load_error if load_error else ""))
     if args.mode == "require-exact":
-        check({(g["loaded"], g["length"], g["samples"]) for g in summaries} ==
-              {(False, 512, 20), (True, 512, 20), (False, 100, 3), (True, 100, 3)},
-              "strict regression missing required 512- or 100-character group")
         # Both sets of samples are retained and checked: invalid load is
         # its own blocking error; value failures in valid load are reported
         # independently. Never allow the environment error to mask a real
         # text failure in another sample.
-        failure = exact_failure([r for r in RECEIPTS if r["load_valid"]])
         if load_error and failure is None:
             raise EnvironmentNotReady(load_error)
         check(load_error is None and failure is None,
               "; ".join(e for e in (load_error, failure) if e))
+        check({(g["loaded"], g["length"], g["samples"]) for g in summaries} ==
+              {(False, 512, 20), (True, 512, 20), (False, 100, 3), (True, 100, 3)},
+              "strict regression missing required 512- or 100-character group")
         # The old polling-arrival metric includes the cost of a new ADB
         # request. Use both actual API wall time and the independent streaming
         # receipt of the final guest key-up (a conservative host-time bound).

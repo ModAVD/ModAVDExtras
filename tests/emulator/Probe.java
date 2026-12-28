@@ -6,6 +6,7 @@ import android.content.pm.ActivityInfo;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -128,6 +129,7 @@ public final class Probe extends Activity {
             // Console touch coordinates are absolute display coordinates, not
             // relative to this View (whose origin can change during immersive
             // mode/rotation). Record both for diagnosing a viewport mismatch.
+            long callbackUptimeMs = SystemClock.uptimeMillis();
             int[] location = new int[2];
             getLocationOnScreen(location);
             if (event.getPointerCount() > 0) {
@@ -143,6 +145,10 @@ public final class Probe extends Activity {
                     .append(event.getPressure(i));
             }
             record(line.toString());
+            // Separate diagnostics keep the existing T event oracle unchanged.
+            // Event/down and callback times are all the guest uptime clock.
+            record("TT " + event.getActionMasked() + " " + event.getDownTime() + " " +
+                event.getEventTime() + " " + callbackUptimeMs);
             return true;
         }
     }
