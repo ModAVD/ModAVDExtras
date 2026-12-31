@@ -108,7 +108,7 @@ static int bind_profile(struct mx_watch* w, const char* file)
            w->token && bound_instance(w);
 }
 
-int mx_watch_create(modavd_handle h, const modavd_open_params* p)
+int mx_watch_create(modavd_handle h, const modavd_open_params* p, const char* binding)
 {
     struct mx_watch* w = calloc(1, sizeof(*w));
     if (!w || pthread_mutex_init(&w->lock, NULL)) {
@@ -118,8 +118,8 @@ int mx_watch_create(modavd_handle h, const modavd_open_params* p)
     h->watch = w;
     w->port = h->console_port;
     w->frame = &h->shm;
-    if (!p->producer_path) {
-        if (!bind_profile(w, p->adb_address + sizeof(MX_NEXT_PROFILE) - 1)) {
+    if (binding) {
+        if (!bind_profile(w, binding)) {
             return MODAVD_E_INVALID;
         }
     }

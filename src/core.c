@@ -196,11 +196,38 @@ int modavd_open(const modavd_open_params* params, modavd_handle* out)
 #ifdef _WIN32
     if (watched) {
 #else
-    /* A v4 caller can explicitly opt in via its address field. Never infer
-     * this from the client name, the port, or the presence of a file. */
+    /* A v4 caller has no producer path. MaaFramework can pass a profile
+     * address. MaaCore passes its actual ADB serial, so the launcher must
+     * supply the binding to this process explicitly. Neither path guesses
+     * from a caller name, a port or the presence of a local file. */
     modavd_open_params profile = { 0 };
+    const char* binding = NULL;
     if (params->adb_address && !strncmp(params->adb_address, MX_NEXT_PROFILE, sizeof(MX_NEXT_PROFILE) - 1)) {
         if (params->flags || params->console_port <= 0) {
+            return MODAVD_E_INVALID;
+        }
+        binding = params->adb_address + sizeof(MX_NEXT_PROFILE) - 1;
+    }
+    else if (!params->flags && (binding = getenv("MODAVD_NEXT_PROFILE")) != NULL) {
+        static const char prefix[] = "emulator-";
+        if (!params->adb_address || strncmp(params->adb_address, prefix, sizeof(prefix) - 1)) {
+            return MODAVD_E_INVALID;
+        }
+        const char* serial = params->adb_address + sizeof(prefix) - 1;
+        int port = parse_port(serial);
+        if (port <= 0 || *serial == '0' || (params->console_port && params->console_port != port)) {
+            return MODAVD_E_INVALID;
+        }
+    }
+    else if (watched && (!(params->flags & MODAVD_OPEN_NO_START) || params->size < sizeof(*params) ||
+                         !params->producer_path || params->producer_path[0] != '/' ||
+                         (params->console_token_path && params->console_token_path[0] != '/'))) {
+#endif
+        return MODAVD_E_INVALID;
+    }
+#ifndef _WIN32
+    if (binding) {
+        if (*binding != '/') {
             return MODAVD_E_INVALID;
         }
         memcpy(&profile, params, offsetof(modavd_open_params, producer_path));
@@ -209,12 +236,7 @@ int modavd_open(const modavd_open_params* params, modavd_handle* out)
         params = &profile;
         watched = 1;
     }
-    else if (watched && (!(params->flags & MODAVD_OPEN_NO_START) || params->size < sizeof(*params) ||
-                         !params->producer_path || params->producer_path[0] != '/' ||
-                         (params->console_token_path && params->console_token_path[0] != '/'))) {
 #endif
-        return MODAVD_E_INVALID;
-    }
     int port = params->console_port > 0 ? params->console_port : modavd_parse_console_port(params->adb_address);
     if (port <= 0 || port > 65535) {
         return MODAVD_E_INVALID;
@@ -279,7 +301,7 @@ int modavd_open(const modavd_open_params* params, modavd_handle* out)
     inst->shm = shm;
 #ifndef _WIN32
     if (watched) {
-        rc = mx_watch_create(inst, params);
+        rc = mx_watch_create(inst, params, binding);
         if (rc != MODAVD_OK) {
             modavd_close(inst);
             return rc;

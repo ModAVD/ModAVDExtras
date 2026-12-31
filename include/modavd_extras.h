@@ -154,7 +154,10 @@ MODAVD_API int modavd_parse_console_port(const char* adb_address);
  * returns NOT_FOUND. A later read maps the new producer's frame automatically.
  * POSIX callers limited to v4 fields can request NO_START | WATCH by
  * supplying adb_address "modavd-next:/absolute/path/to/next.conf", a positive
- * console_port and zero flags. See the README for the private binding format.
+ * console_port and zero flags. For clients which only pass the serial, the
+ * launcher can set MODAVD_NEXT_PROFILE for that child alone. This path only
+ * accepts emulator-<port> matching the private binding and zero flags.
+ * See the README for the private binding format.
  * On Windows the handle holds the mapping only while the emulator listening on
  * the console port runs: when it exits the mapping is released, so the next
  * emulator on the port can share frames at its own size (ModAVD/ModAVD#210).

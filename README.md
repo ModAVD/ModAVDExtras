@@ -69,6 +69,8 @@ if (modavd_open(&p, &h) == MODAVD_OK) {
 - 所有函数返回 `MODAVD_OK`（0）或负的 `MODAVD_E_*`。
 - Linux、macOS 上 `modavd_open` 默认先经控制台开流（`screenrecord webrtc start`），所以控制台要连得上、鉴权要能过；模拟器退出后旧的共享内存可能还在，不开流会拿到上次的旧画面。确定映射属于当前实例而且已经在开流的，带 `MODAVD_OPEN_NO_START` 跳过控制台。ModAVD 新引擎没有这条命令，要带这个标志。
 - macOS 和 Linux 的 Next 客户端先检查 `modavd_api_version() >= 5`，再用 `MODAVD_OPEN_NO_START | MODAVD_OPEN_WATCH`。把可信 SDK 中的 QEMU 绝对路径传给 `producer_path`。需要输入时，把隔离主目录中的私有令牌文件绝对路径传给 `console_token_path`（macOS 为 `runtime/next/home/.emulator_console_auth_token`），仅截图时传空指针。库会复制两个路径。每次读取都检查写入进程，进程退出后下次读取会释放旧映射并返回 `NOT_FOUND`，每秒最多尝试四次重连。每次鉴权都会检查接收连接的进程并重新读取令牌。断连时不会重发结果未知的操作。
+- 仅能传 v4 字段的客户端可以传 `modavd-next:/绝对路径/next.conf` 作为地址，并填写控制台端口。对于只传 `emulator-端口` 的客户端，集成程序可以只给目标子进程设置 `MODAVD_NEXT_PROFILE`，值为同一个文件的绝对路径。两种调用都传零标志位。库会验证端口和实例，直接接入现有画面并监视写入进程。不要全局设置该变量。
+- 绑定文件使用当前用户独占的普通文件，权限为 `0600`。按顺序写六行 UTF-8 文本，每行以 LF 结束。第一行为 `modavd-next-v1`，后五行依次为十进制控制台端口、实例编号、实例目录的十进制 `st_dev:st_ino`、工作区真实绝对路径和 QEMU 可执行文件真实绝对路径。连接器应从已验证的管理器读取这些值。重建实例后请重新导出。文件中无需写入令牌。
 - 结构体开头是 `size`，以后加字段不破坏旧的调用方。
 - `modavd_api_version()` 每加一个函数或错误码就加一，函数从不删。`modavd_capabilities()` 说明这个实例能做哪些事。
 - `modavd_frame_info` 里有帧号和时间戳：调用方可以据此跳过重复帧，也能分清「画面没变」和「模拟器卡住」。

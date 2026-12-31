@@ -90,7 +90,7 @@ struct mx_watch;
 #ifndef _WIN32
 #define MX_NEXT_PROFILE "modavd-next:"
 int mx_shm_open_next(int port, mx_shm* out);
-int mx_watch_create(modavd_handle h, const modavd_open_params* params);
+int mx_watch_create(modavd_handle h, const modavd_open_params* params, const char* binding);
 void mx_watch_destroy(struct mx_watch* w);
 int mx_watch_lock(struct mx_watch* w);
 void mx_watch_unlock(struct mx_watch* w);
