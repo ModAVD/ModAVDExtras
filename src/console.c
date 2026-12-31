@@ -155,12 +155,14 @@ static int send_line(mx_socket s, const char* line)
     return send(s, cmd, n, MX_SEND_FLAGS) == n ? 0 : -1;
 }
 
-int mx_console_open(int port, int timeout_ms, mx_console* c)
+int mx_console_open(int port, int timeout_ms, mx_console* c, struct mx_watch* watch)
 {
     c->sock = (intptr_t)MX_BAD_SOCKET;
     c->port = port;
-    char token[256];
-    read_auth_token(token, sizeof(token));
+    char token[256] = { 0 };
+    if (!watch) {
+        read_auth_token(token, sizeof(token));
+    }
 
 #ifdef _WIN32
     WSADATA wsa;
@@ -209,6 +211,11 @@ int mx_console_open(int port, int timeout_ms, mx_console* c)
             rc = MODAVD_E_IO;
         }
     }
+#ifndef _WIN32
+    if (watch && rc == MODAVD_OK) {
+        rc = mx_watch_auth(watch, s, token, sizeof(token));
+    }
+#endif
     if (rc == MODAVD_OK && token[0]) {
         char auth[300];
         snprintf(auth, sizeof(auth), "auth %s", token);

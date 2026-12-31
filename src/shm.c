@@ -27,8 +27,7 @@ void mx_shm_name(int port, char* buf, size_t cap)
     /* The emulator's SharedMemory_win32 prefixes the handle with "SHM_". */
     snprintf(buf, cap, "SHM_videmulator%d", port);
 #else
-    /* SharedMemory_posix passes the handle to shm_open() as is. */
-    snprintf(buf, cap, "videmulator%d", port);
+    snprintf(buf, cap, "/videmulator%d", port);
 #endif
 }
 
@@ -86,11 +85,17 @@ void mx_shm_close(mx_shm* shm)
 
 #else
 
-int mx_shm_open(int port, mx_shm* out)
+static int map_frame(int port, mx_shm* out, int next)
 {
     char name[64];
     mx_shm_name(port, name, sizeof(name));
     int fd = shm_open(name, O_RDONLY, 0);
+#ifdef __APPLE__
+    /* Classic passed a bare name. Darwin distinguishes the two objects. */
+    if (!next && fd < 0 && errno == ENOENT) {
+        fd = shm_open(name + 1, O_RDONLY, 0);
+    }
+#endif
     if (fd < 0) {
         if (errno == ENOENT) {
             return MODAVD_E_NOT_READY;
@@ -99,7 +104,8 @@ int mx_shm_open(int port, mx_shm* out)
         return MODAVD_E_IO;
     }
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < MX_HEADER_SIZE) {
+    if (fstat(fd, &st) != 0 || st.st_size < MX_HEADER_SIZE ||
+        (next && (st.st_uid != geteuid() || (st.st_mode & 077)))) {
         close(fd);
         return MODAVD_E_IO;
     }
@@ -114,6 +120,9 @@ int mx_shm_open(int port, mx_shm* out)
     out->size = (size_t)st.st_size;
     return MODAVD_OK;
 }
+
+int mx_shm_open(int port, mx_shm* out) { return map_frame(port, out, 0); }
+int mx_shm_open_next(int port, mx_shm* out) { return map_frame(port, out, 1); }
 
 void mx_shm_close(mx_shm* shm)
 {

@@ -11,7 +11,7 @@
 int mx_console_command(int port, const char* command, int timeout_ms)
 {
     mx_console c;
-    int rc = mx_console_open(port, timeout_ms, &c);
+    int rc = mx_console_open(port, timeout_ms, &c, NULL);
     if (rc != MODAVD_OK) {
         return rc;
     }

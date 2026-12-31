@@ -80,11 +80,24 @@ typedef struct mx_shm {
 } mx_shm;
 
 /* Platform name of the shared frame of a console port:
- * "SHM_videmulator<port>" on Windows, "videmulator<port>" elsewhere. */
+ * "SHM_videmulator<port>" on Windows, "/videmulator<port>" elsewhere. */
 void mx_shm_name(int port, char* buf, size_t cap);
 /* MODAVD_OK, MODAVD_E_NOT_READY (no such region) or MODAVD_E_IO. */
 int mx_shm_open(int port, mx_shm* out);
 void mx_shm_close(mx_shm* shm);
+
+struct mx_watch;
+#ifndef _WIN32
+#define MX_NEXT_PROFILE "modavd-next:"
+int mx_shm_open_next(int port, mx_shm* out);
+int mx_watch_create(modavd_handle h, const modavd_open_params* params);
+void mx_watch_destroy(struct mx_watch* w);
+int mx_watch_lock(struct mx_watch* w);
+void mx_watch_unlock(struct mx_watch* w);
+int mx_watch_auth(struct mx_watch* w, int sock, char* token, size_t cap);
+int mx_watch_input(struct mx_watch* w);
+int mx_watch_epoch(struct mx_watch* w, uint64_t* epoch);
+#endif
 
 /* ---- console.c ---- */
 /* Sends one command to the emulator console on 127.0.0.1:port, after the
@@ -105,7 +118,7 @@ typedef struct mx_console {
 /* Connects and authenticates. MODAVD_OK, MODAVD_E_NOT_FOUND (could not
  * connect), MODAVD_E_NO_REPLY (connected, but no answer) or MODAVD_E_IO (auth
  * failed). timeout_ms bounds each reply. */
-int mx_console_open(int port, int timeout_ms, mx_console* c);
+int mx_console_open(int port, int timeout_ms, mx_console* c, struct mx_watch* watch);
 /* MODAVD_OK, MODAVD_E_IO (the console answered KO) or MODAVD_E_NO_REPLY
  * (the session broke; it is closed and may be opened again). */
 int mx_console_send(mx_console* c, const char* command);
@@ -175,6 +188,7 @@ struct mx_input; /* lock, console session and pressed contacts of one handle */
 /* MODAVD_CAP_KEY when the console has "event key", else 0. Asks the console once per session. */
 uint32_t mx_input_capabilities(struct mx_input* in);
 struct mx_input* mx_input_create(int console_port);
+void mx_input_watch(struct mx_input* in, struct mx_watch* watch);
 /* Lifts the contacts still down, closes the session and frees. */
 void mx_input_destroy(struct mx_input* in);
 
@@ -197,6 +211,8 @@ struct modavd_instance {
     void* emu_process; /* HANDLE of the watched emulator, NULL when none */
     void* emu_wait;    /* its RegisterWaitForSingleObject wait, NULL when none */
     uint64_t reattach_ms; /* GetTickCount64() of the last attempt to map again */
+#else
+    struct mx_watch* watch;
 #endif
 };
 

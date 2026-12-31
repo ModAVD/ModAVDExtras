@@ -9,10 +9,6 @@ on:
         description: Existing vX.Y.Z tag (manual retry only)
         required: true
         type: string
-      build_macos:
-        description: Build the optional macOS library (disable if no runner is available)
-        default: true
-        type: boolean
 
 permissions: {}
 
@@ -113,12 +109,11 @@ jobs:
           if-no-files-found: error
 
   macos:
-    if: github.repository == 'ModAVD/ModAVDExtras' && (github.event_name == 'push' || inputs.build_macos)
+    if: github.repository == 'ModAVD/ModAVDExtras'
     needs: check
     runs-on: macos-15
     # Build runtime limit; it does not reserve a hosted runner.
     timeout-minutes: 20
-    continue-on-error: true
     permissions:
       contents: read
     steps:
@@ -136,7 +131,11 @@ jobs:
           cmake --build build
           ctest --test-dir build --output-on-failure
           mkdir artifacts
-          cp "build/libmodavd_extras.dylib" artifacts/
+          lib=build/libmodavd_extras.dylib
+          test "$(lipo -archs "$lib")" = arm64
+          codesign --force --sign - --identifier org.modavd.extras --timestamp=none "$lib"
+          codesign --verify --strict "$lib"
+          cp "$lib" artifacts/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-macos-15
@@ -144,10 +143,9 @@ jobs:
           if-no-files-found: error
 
   publish:
-    # A missing optional job is fine, but a cancelled workflow is not a publish request.
     if: >-
       !cancelled() && github.repository == 'ModAVD/ModAVDExtras' &&
-      needs.windows.result == 'success' && needs.linux.result == 'success'
+      needs.windows.result == 'success' && needs.linux.result == 'success' && needs.macos.result == 'success'
     needs: [check, windows, linux, macos]
     runs-on: ubuntu-24.04
     timeout-minutes: 10

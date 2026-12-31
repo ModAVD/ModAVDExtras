@@ -188,10 +188,33 @@ int modavd_parse_console_port(const char* adb_address)
 
 int modavd_open(const modavd_open_params* params, modavd_handle* out)
 {
-    if (!params || params->size < sizeof(modavd_open_params) || !out) {
+    if (!params || params->size < offsetof(modavd_open_params, producer_path) || !out) {
         return MODAVD_E_INVALID;
     }
     *out = NULL;
+    int watched = (params->flags & MODAVD_OPEN_WATCH) != 0;
+#ifdef _WIN32
+    if (watched) {
+#else
+    /* A v4 caller can explicitly opt in via its address field. Never infer
+     * this from the client name, the port, or the presence of a file. */
+    modavd_open_params profile = { 0 };
+    if (params->adb_address && !strncmp(params->adb_address, MX_NEXT_PROFILE, sizeof(MX_NEXT_PROFILE) - 1)) {
+        if (params->flags || params->console_port <= 0) {
+            return MODAVD_E_INVALID;
+        }
+        memcpy(&profile, params, offsetof(modavd_open_params, producer_path));
+        profile.size = sizeof(profile);
+        profile.flags = MODAVD_OPEN_NO_START | MODAVD_OPEN_WATCH;
+        params = &profile;
+        watched = 1;
+    }
+    else if (watched && (!(params->flags & MODAVD_OPEN_NO_START) || params->size < sizeof(*params) ||
+                         !params->producer_path || params->producer_path[0] != '/' ||
+                         (params->console_token_path && params->console_token_path[0] != '/'))) {
+#endif
+        return MODAVD_E_INVALID;
+    }
     int port = params->console_port > 0 ? params->console_port : modavd_parse_console_port(params->adb_address);
     if (port <= 0 || port > 65535) {
         return MODAVD_E_INVALID;
@@ -210,7 +233,7 @@ int modavd_open(const modavd_open_params* params, modavd_handle* out)
     }
 #endif
     mx_shm shm = { 0 };
-    int rc = mx_shm_open(port, &shm);
+    int rc = watched ? MODAVD_OK : mx_shm_open(port, &shm);
     if (rc == MODAVD_E_NOT_READY && !(params->flags & MODAVD_OPEN_NO_START)) {
 #ifdef _WIN32
         int console = mx_console_command(port, "screenrecord webrtc start", 3000);
@@ -254,6 +277,17 @@ int modavd_open(const modavd_open_params* params, modavd_handle* out)
     inst->console_port = port;
     inst->simd = mx_cpu_simd();
     inst->shm = shm;
+#ifndef _WIN32
+    if (watched) {
+        rc = mx_watch_create(inst, params);
+        if (rc != MODAVD_OK) {
+            modavd_close(inst);
+            return rc;
+        }
+        mx_input_watch(inst->input, inst->watch);
+        shm = inst->shm;
+    }
+#endif
     const volatile mx_video_info* vi = (const volatile mx_video_info*)shm.view;
     uint32_t fps = vi->fps;
     mx_log(MODAVD_LOG_INFO, "open port=%d %ux%u fps=%u frame=%u size=%zu%s client=%s", port, vi->width, vi->height,
@@ -282,6 +316,9 @@ void modavd_close(modavd_handle h)
 #endif
     /* Lifts the contacts this handle left down. */
     mx_input_destroy(h->input);
+#ifndef _WIN32
+    mx_watch_destroy(h->watch);
+#endif
     mx_shm_close(&h->shm);
     free(h);
 }
@@ -291,6 +328,11 @@ uint32_t modavd_capabilities(modavd_handle h)
     if (!h) {
         return 0;
     }
+#ifndef _WIN32
+    if (h->watch && !mx_watch_input(h->watch)) {
+        return MODAVD_CAP_SCREENCAP;
+    }
+#endif
     return MODAVD_CAP_SCREENCAP | MODAVD_CAP_TOUCH | MODAVD_CAP_TEXT | mx_input_capabilities(h->input);
 }
 
@@ -570,7 +612,12 @@ int mx_capture_frame(struct modavd_instance* h, uint32_t format, uint32_t flags,
     ReleaseSRWLockShared(lock);
     return rc;
 #else
-    return mx_copy_frame(&h->shm, format, flags, h->simd, buf, buf_size, info);
+    int rc = mx_watch_lock(h->watch);
+    if (rc == MODAVD_OK) {
+        rc = mx_copy_frame(&h->shm, format, flags, h->simd, buf, buf_size, info);
+        mx_watch_unlock(h->watch);
+    }
+    return rc;
 #endif
 }
 
@@ -590,6 +637,10 @@ size_t mx_read_header(struct modavd_instance* h, mx_video_info* out)
     }
 #endif
     AcquireSRWLockShared((PSRWLOCK)&h->shm_lock);
+#else
+    if (mx_watch_lock(h->watch) != MODAVD_OK) {
+        return 0;
+    }
 #endif
     if (h->shm.view && h->shm.size >= MX_HEADER_SIZE) {
         const volatile mx_video_info* vi = (const volatile mx_video_info*)h->shm.view;
@@ -602,6 +653,8 @@ size_t mx_read_header(struct modavd_instance* h, mx_video_info* out)
     }
 #ifdef _WIN32
     ReleaseSRWLockShared((PSRWLOCK)&h->shm_lock);
+#else
+    mx_watch_unlock(h->watch);
 #endif
     return size;
 }

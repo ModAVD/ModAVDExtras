@@ -49,6 +49,8 @@ struct mx_input {
     mx_mutex lock;
     int port;
     mx_console console;
+    struct mx_watch* watch;
+    uint64_t epoch;
     uint32_t down; /* bit n: contact n is pressed */
     int key_cmd;   /* the console of this session has "event key": 1 yes, -1 no, 0 not asked */
 };
@@ -102,6 +104,30 @@ struct mx_input* mx_input_create(int console_port)
     return in;
 }
 
+void mx_input_watch(struct mx_input* in, struct mx_watch* watch) { in->watch = watch; }
+
+/* Called under the input lock. No code holding the frame lock calls input.
+ * Do not replay contacts, including cleanup releases, into a replacement. */
+static int refresh_locked(struct mx_input* in)
+{
+#ifndef _WIN32
+    if (in->watch) {
+        uint64_t epoch = 0;
+        int rc = mx_watch_epoch(in->watch, &epoch);
+        if (epoch != in->epoch) {
+            mx_console_close(&in->console);
+            in->key_cmd = 0;
+            in->down = 0;
+            in->epoch = epoch;
+        }
+        return rc;
+    }
+#else
+    (void)in;
+#endif
+    return MODAVD_OK;
+}
+
 /* Sends one command on the session, opening it first and once more if it broke
  * (the emulator restarted, or closed an idle session). Caller holds the lock. */
 static int query_locked(struct mx_input* in, const char* command, char* reply, size_t cap)
@@ -109,16 +135,26 @@ static int query_locked(struct mx_input* in, const char* command, char* reply, s
     if (cap) {
         reply[0] = '\0'; /* opening the session can fail before anything is asked */
     }
+    uint64_t epoch = in->epoch;
+    int status = refresh_locked(in);
+    if (status != MODAVD_OK || (epoch && epoch != in->epoch)) {
+        return status != MODAVD_OK ? status : MODAVD_E_NOT_FOUND;
+    }
+    epoch = in->epoch;
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (in->console.sock == -1) {
-            int rc = mx_console_open(in->port, MX_INPUT_TIMEOUT_MS, &in->console);
+            int rc = mx_console_open(in->port, MX_INPUT_TIMEOUT_MS, &in->console, in->watch);
             if (rc != MODAVD_OK) {
                 return rc;
             }
             in->key_cmd = 0; /* maybe another emulator now */
+            if (in->watch && (refresh_locked(in) != MODAVD_OK || epoch != in->epoch)) {
+                return MODAVD_E_NOT_FOUND;
+            }
         }
         int rc = mx_console_query(&in->console, command, reply, cap);
-        if (rc != MODAVD_E_NO_REPLY) {
+        /* The new process must not receive an ambiguous write from the old one. */
+        if (rc != MODAVD_E_NO_REPLY || in->watch) {
             return rc;
         }
     }
@@ -143,6 +179,9 @@ static int send_locked(struct mx_input* in, const char* command)
 /* Lifts every pressed contact. Caller holds the lock. */
 static int release_all_locked(struct mx_input* in)
 {
+    if (in->down && refresh_locked(in) != MODAVD_OK) {
+        return MODAVD_E_NOT_FOUND;
+    }
     int result = MODAVD_OK;
     for (int c = 0; c < MX_MAX_CONTACTS; ++c) {
         if (!(in->down & (1u << c))) {
@@ -200,12 +239,17 @@ static int touch(modavd_handle h, int display, int action, int contact, int x, i
     int rc = MODAVD_OK;
     int w = 0, hgt = 0;
 
-    /* Before the input lock, so that the two locks are never nested. x and y
-     * belong to the frame the caller saw, so an earlier size is not wrong. */
+    /* Read geometry before taking the input lock, as required by the Windows
+     * callback. POSIX also rechecks the producer before writing. */
     if (action != MX_TOUCH_UP) {
         display_size(h, &w, &hgt);
     }
     mx_mutex_lock(&in->lock);
+    rc = refresh_locked(in);
+    if (rc != MODAVD_OK) {
+        mx_mutex_unlock(&in->lock);
+        return rc;
+    }
     if (action == MX_TOUCH_UP) {
         /* Lifting a contact that is not down sends nothing. */
         if (in->down & bit) {
@@ -474,6 +518,12 @@ static void sleep_ms(int ms)
 /* 1 when the console has "event key" (asked once per session), 0 when not, or a MODAVD_E_* code. */
 static int key_command_locked(struct mx_input* in)
 {
+    if (in->watch) {
+        /* Next's legacy console forwards EV_KEY as an evdev key. It has
+         * no Classic "event key" subcommand. */
+        int rc = refresh_locked(in);
+        return rc == MODAVD_OK ? 1 : rc;
+    }
     if (in->console.sock != -1 && in->key_cmd != 0) {
         return in->key_cmd > 0;
     }
@@ -524,7 +574,8 @@ int modavd_key(modavd_handle h, int display, int android_keycode, int down)
         rc = has;
     }
     else if (has && mx_key_linux_code(android_keycode)) {
-        snprintf(cmd, sizeof(cmd), "event key %d %d", mx_key_linux_code(android_keycode), down ? 1 : 0);
+        snprintf(cmd, sizeof(cmd), in->watch ? "event send 1:%d:%d" : "event key %d %d",
+                 mx_key_linux_code(android_keycode), down ? 1 : 0);
         rc = send_locked(in, cmd);
     }
     else {

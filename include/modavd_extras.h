@@ -40,8 +40,9 @@ extern "C" {
 /* Bumped whenever a function or field is added, or a declared one starts to work.
  * Nothing is ever removed.
  * 1: capture. 2: touch (modavd_touch_*). 3: keys and text (modavd_key, modavd_input_text).
- * 4: MODAVD_E_NO_REPLY, which was part of MODAVD_E_NOT_FOUND before. */
-#define MODAVD_API_VERSION 4
+ * 4: MODAVD_E_NO_REPLY, which was part of MODAVD_E_NOT_FOUND before.
+ * 5: monitored Next shared memory and isolated console authentication. */
+#define MODAVD_API_VERSION 5
 
 typedef struct modavd_instance* modavd_handle;
 
@@ -79,6 +80,9 @@ enum {
     /* Only open the shared mapping, without contacting the console. The caller
      * must ensure it belongs to the current emulator and sharing is active. */
     MODAVD_OPEN_NO_START = 1u << 0,
+    /* macOS and Linux Next. Combine with NO_START. Track the writer of
+     * /videmulator<port> and reattach after a restart. Requires API v5. */
+    MODAVD_OPEN_WATCH = 1u << 1,
 };
 
 /* modavd_capture() flags */
@@ -101,6 +105,11 @@ typedef struct modavd_open_params {
     const char* client_name; /* e.g. "MaaCore v6.21.2", only for logs; may be NULL */
     uint32_t flags;          /* MODAVD_OPEN_* */
     int timeout_ms;          /* how long to wait for frame sharing after starting it; 0 = 2000 */
+    /* v5, used only with WATCH. Both names are copied during open. Supply
+     * absolute paths from the trusted installation. NULL token = capture only.
+     * The token is read afresh for each connection, never taken from HOME. */
+    const char* producer_path;      /* executable holding the writable frame */
+    const char* console_token_path; /* private .emulator_console_auth_token */
 } modavd_open_params;
 
 typedef struct modavd_frame_info {
@@ -141,6 +150,11 @@ MODAVD_API int modavd_parse_console_port(const char* adb_address);
  * opening the mapping: named regions can survive an emulator restart. Console
  * auth/command failures return MODAVD_E_IO, even if an old mapping exists.
  * The first frame may not have arrived yet; capture then returns NOT_READY.
+ * With WATCH, each read checks the producer. While it is absent, capture
+ * returns NOT_FOUND. A later read maps the new producer's frame automatically.
+ * POSIX callers limited to v4 fields can request NO_START | WATCH by
+ * supplying adb_address "modavd-next:/absolute/path/to/next.conf", a positive
+ * console_port and zero flags. See the README for the private binding format.
  * On Windows the handle holds the mapping only while the emulator listening on
  * the console port runs: when it exits the mapping is released, so the next
  * emulator on the port can share frames at its own size (ModAVD/ModAVD#210).
