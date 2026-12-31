@@ -25,6 +25,7 @@ ModAVD 组织的通用规矩见 [ModAVD 的 CONTRIBUTING.md](https://github.com/
 - 新功能和修的 bug 带单元测试。测试不需要模拟器，用 `tests/fake_frame.h` 的假共享内存。
 - 提交前把被测的代码故意改坏一两处，确认测试会红，结果写进 PR。
 - 在 ModAVD 实例上的实测（截图延迟、和旧外壳对比）写进 PR：测了几次、什么分辨率、当时的负载。
+- 按[PR 模板](.github/pull_request_template.md)说明接口或兼容外壳的变化对旧调用方有什么影响，关联配套 PR 并写明发布顺序。比较截图耗时时，在相同负载和分辨率下交替测几轮。
 
 ## workflow
 

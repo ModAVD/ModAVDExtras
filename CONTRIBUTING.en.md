@@ -25,6 +25,7 @@ These are the rules of this repository.
 - New features and bug fixes come with unit tests. The tests do not need an emulator. They use the fake shared memory in `tests/fake_frame.h`.
 - Before you commit, break the code under test on purpose in one or two places, make sure the tests turn red, and put the result in the PR.
 - Put tests on a ModAVD instance (capture latency, comparison with the old shell) in the PR: how many runs, what resolution, and the load at the time.
+- Use the [PR template](.github/pull_request_template.md) to explain how API or shim changes affect older callers. Link companion PRs and state release order. When comparing capture times, alternate between builds over several runs at the same load and resolution.
 
 ## Workflows
 
