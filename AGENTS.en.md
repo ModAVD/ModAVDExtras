@@ -29,6 +29,7 @@ For the general rules (language, commit messages, attribution, privacy, how to t
 - Windows: `pwsh -NoProfile -File .\build.ps1` (needs Visual Studio 2022 or Build Tools, CMake and Ninja); by default it runs ctest after the build. Linux and macOS: `cmake -S . -B build -DCMAKE_BUILD_TYPE=Release`, `cmake --build build`, `ctest --test-dir build --output-on-failure`. Warnings are errors.
 - Unit tests need no emulator; they use the fake shared memory in `tests/fake_frame.h`. A new feature or a bug fix comes with a unit test; before committing, break the code under test on purpose in one or two places, check that the test goes red, and put the result in the PR.
 - Tests on a ModAVD instance (screenshot latency, comparison with the old shim) go in the PR: how many runs, which resolution, and the load at the time.
+- Use the [PR template](.github/pull_request_template.md) to explain how API or shim changes affect older callers. Link companion PRs and state release order. When comparing capture times, alternate between builds over several runs at the same load and resolution.
 - If you change `build.ps1`: check its syntax with the PowerShell parser. If you change `scripts/`: `python -B -X utf8 -m unittest discover -s scripts -p "test_*.py"`.
 - Run the privacy scan before you submit: `python scripts/privacy.py . --allowlist scripts/privacy-allowlist.json`.
 - If you change `.github/workflows/`: pin third-party actions to a full 40-character commit SHA, do not use `pull_request_target`, and do not use self-hosted runners.

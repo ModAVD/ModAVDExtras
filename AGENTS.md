@@ -29,6 +29,7 @@
 - Windows：`pwsh -NoProfile -File .\build.ps1`（要 Visual Studio 2022 或 Build Tools、CMake、Ninja），默认编完就跑 ctest。Linux、macOS：`cmake -S . -B build -DCMAKE_BUILD_TYPE=Release`、`cmake --build build`、`ctest --test-dir build --output-on-failure`。编译把警告当错误。
 - 单元测试不需要模拟器，用 `tests/fake_frame.h` 的假共享内存。新功能和修的 bug 带单元测试；提交前把被测代码故意改坏一两处，确认测试会红，结果写进 PR。
 - 在 ModAVD 实例上的实测（截图延迟、和旧外壳对比）写进 PR：测了几次、什么分辨率、当时的负载。
+- 按[PR 模板](.github/pull_request_template.md)说明接口或兼容外壳的变化对旧调用方有什么影响，关联配套 PR 并写明发布顺序。比较截图耗时时，在相同负载和分辨率下交替测几轮。
 - 改了 `build.ps1`：用 PowerShell 解析器查语法。改了 `scripts/`：`python -B -X utf8 -m unittest discover -s scripts -p "test_*.py"`。
 - 提交前扫一遍隐私：`python scripts/privacy.py . --allowlist scripts/privacy-allowlist.json`。
 - 改了 `.github/workflows/`：第三方 action 钉到 40 位提交 SHA，不用 `pull_request_target`，不用自托管 runner。
