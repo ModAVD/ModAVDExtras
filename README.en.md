@@ -124,7 +124,13 @@ Do not create a draft Release in the web UI to make the tag. CI accepts only tag
 
 `gh release create` first creates a draft while uploading assets. If an upload fails and leaves that draft behind, delete only the draft Release (keep the existing tag), then retry the workflow.
 
-The default CMake version is for development only; release CI supplies `MODAVD_EXTRAS_VERSION` from the tag. Windows and Linux remain required. If the optional macOS job cannot acquire a runner, cancel that release run and use Actions → Release → Run workflow on `main` with the existing unpublished tag and `build_macos=false`. The notes state when the dylib is absent. To reproduce a published version locally, set `./build.ps1 -Version X.Y.Z` to the numeric tag without `v`.
+The default CMake version is for development only; release CI supplies `MODAVD_EXTRAS_VERSION` from the tag. Windows and Linux are required; macOS is optional.
+
+- If the macOS job fails or gets no runner within 15 minutes, it is queued again automatically, up to three times and about an hour in all. After that Windows and Linux are released, and the notes say the macOS library is missing.
+- To skip the wait, cancel that release run, then use Actions → Release → Run workflow on `main` with the existing unpublished tag and `build_macos` off.
+- To add the macOS library later, run Release on `main` with the latest published tag and `macos_only` ticked. Files cannot be added to a published release, so the library is released separately as `vX.Y.Z-macos`, built from the same commit.
+
+To reproduce a published version locally, set `./build.ps1 -Version X.Y.Z` to the numeric tag without `v`.
 
 ## License
 
