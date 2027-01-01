@@ -31,8 +31,8 @@ static void log_sink(int level, const char* msg, void* user)
 #define CONSOLE 20010
 #define LU_BU "\xe5\x90\x95\xe5\xb8\x83" /* U+5415 U+5E03 */
 
-/* One call against a fake set up as like; says what came back and what arrived. */
-static void expect(const char* name, const fake_ime* like, const char* text, int wait, int want, const char* got,
+/* One call against a fake that behaves like that; says what came back and what arrived. */
+static void expect(const char* name, const fake_ime_ways* like, const char* text, int wait, int want, const char* got,
                    int dumps)
 {
     fake_ime* f = (fake_ime*)malloc(sizeof(*f));
@@ -42,12 +42,7 @@ static void expect(const char* name, const fake_ime* like, const char* text, int
         free(f);
         return;
     }
-    f->focus_after_ms = like->focus_after_ms;
-    f->refuse = like->refuse;
-    f->impostor = like->impostor;
-    f->old = like->old;
-    f->lost = like->lost;
-    f->unconfirmed = like->unconfirmed;
+    fake_ime_set(f, *like);
     int rc = mx_ime_type(f->port, CONSOLE, text, wait);
     fake_ime_stop(f);
     if (rc != want || strcmp(f->got, got) != 0 || f->dumps != dumps) {
@@ -63,14 +58,14 @@ static void expect(const char* name, const fake_ime* like, const char* text, int
 
 static void test_text(void)
 {
-    static const fake_ime ok = { 0 };
-    static const fake_ime late = { .focus_after_ms = 100 };
-    static const fake_ime never = { .focus_after_ms = -1 };
-    static const fake_ime refuse = { .refuse = 1 };
-    static const fake_ime impostor = { .impostor = 1 };
-    static const fake_ime old = { .old = 1 };
-    static const fake_ime lost = { .lost = 1 };
-    static const fake_ime unconfirmed = { .unconfirmed = 1 };
+    static const fake_ime_ways ok = { 0 };
+    static const fake_ime_ways late = { .focus_after_ms = 100 };
+    static const fake_ime_ways never = { .focus_after_ms = -1 };
+    static const fake_ime_ways refuse = { .refuse = 1 };
+    static const fake_ime_ways impostor = { .impostor = 1 };
+    static const fake_ime_ways old = { .old = 1 };
+    static const fake_ime_ways lost = { .lost = 1 };
+    static const fake_ime_ways unconfirmed = { .unconfirmed = 1 };
 
     expect("text", &ok, LU_BU, 1, MODAVD_OK, "C" LU_BU "|", 1);
     expect("lines", &ok, "\na" LU_BU "\n\nb\n", 1, MODAVD_OK, "K66|Ca" LU_BU "|K66|K66|Cb|K66|", 1);
@@ -100,7 +95,7 @@ static void test_long_text(void)
     enum { kChars = 11000 }; /* three bytes each: 16384 is not a multiple of three */
     char* text = (char*)malloc(kChars * 3 + 1);
     char* want = (char*)malloc(kChars * 3 + 16);
-    static const fake_ime ok = { 0 };
+    static const fake_ime_ways ok = { 0 };
     if (text && want) {
         for (int i = 0; i < kChars; ++i) memcpy(text + 3 * i, "\xe4\xb8\xad", 3);
         text[kChars * 3] = '\0';

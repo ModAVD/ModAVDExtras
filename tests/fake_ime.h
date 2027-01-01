@@ -20,6 +20,10 @@
 typedef SOCKET ime_sock;
 typedef int ime_socklen;
 typedef HANDLE ime_thread;
+typedef SRWLOCK ime_mutex;
+#define ime_mutex_init(m) InitializeSRWLock(m)
+#define ime_lock(m) AcquireSRWLockExclusive(m)
+#define ime_unlock(m) ReleaseSRWLockExclusive(m)
 #define IME_BAD_SOCK INVALID_SOCKET
 #define ime_close closesocket
 #define IME_THREAD_MAIN(name) static DWORD WINAPI name(LPVOID arg)
@@ -36,6 +40,10 @@ typedef HANDLE ime_thread;
 typedef int ime_sock;
 typedef socklen_t ime_socklen;
 typedef pthread_t ime_thread;
+typedef pthread_mutex_t ime_mutex;
+#define ime_mutex_init(m) pthread_mutex_init(m, NULL)
+#define ime_lock(m) pthread_mutex_lock(m)
+#define ime_unlock(m) pthread_mutex_unlock(m)
 #define IME_BAD_SOCK (-1)
 #define ime_close close
 #define IME_THREAD_MAIN(name) static void* name(void* arg)
@@ -50,21 +58,25 @@ static void ime_sleep(int ms)
 
 #define FAKE_IME_CONNECTIONS 32
 
-/* Set between fake_ime_start() and the call under test; read what it got after
- * fake_ime_stop(), which joins every thread. */
-typedef struct fake_ime {
+/* How it behaves towards the next connections, see fake_ime_set(). */
+typedef struct fake_ime_ways {
     int focus_after_ms; /* a text field gets the focus that long after the greeting; -1: never */
     int refuse;         /* the adb server knows no such device */
     int impostor;       /* the one at the socket is not the input method */
     int old;            /* ends the connection on Q, as input methods before Q do */
     int lost;           /* commands that reach no text field */
     int unconfirmed;    /* does not answer the second Q */
+} fake_ime_ways;
 
+/* Read what it got after fake_ime_stop(), which joins every thread. */
+typedef struct fake_ime {
     int port;
+    ime_mutex lock; /* for the next five */
+    fake_ime_ways ways;
     int dumps;        /* how often the identity was asked for */
     char got[65536];  /* "C<text>|", "K<code>|" */
     size_t got_len;
-    char device[64];  /* the last transport asked for */
+    char device[256]; /* the last transport asked for */
     ime_sock listener;
     ime_thread server, clients[FAKE_IME_CONNECTIONS];
     ime_sock socks[FAKE_IME_CONNECTIONS];
@@ -99,12 +111,15 @@ static void fake_ime_write(ime_sock s, const void* data, int len)
 
 static void fake_ime_note(fake_ime* f, char kind, const char* text, size_t len)
 {
-    if (f->got_len + len + 3 > sizeof(f->got)) return;
-    f->got[f->got_len++] = kind;
-    memcpy(f->got + f->got_len, text, len);
-    f->got_len += len;
-    f->got[f->got_len++] = '|';
-    f->got[f->got_len] = '\0';
+    ime_lock(&f->lock);
+    if (f->got_len + len + 3 <= sizeof(f->got)) {
+        f->got[f->got_len++] = kind;
+        memcpy(f->got + f->got_len, text, len);
+        f->got_len += len;
+        f->got[f->got_len++] = '|';
+        f->got[f->got_len] = '\0';
+    }
+    ime_unlock(&f->lock);
 }
 
 static void fake_ime_focus(ime_sock s, int active)
@@ -114,7 +129,7 @@ static void fake_ime_focus(ime_sock s, int active)
     fake_ime_write(s, f, sizeof(f));
 }
 
-static void fake_ime_serve(fake_ime* f, ime_sock s)
+static void fake_ime_serve(fake_ime* f, const fake_ime_ways* ways, ime_sock s)
 {
     static const unsigned char kHello[9] = { 5, 0, 0, 0, 'V', 1, 0, 0, 0 };
     static const unsigned char kCursor[21] = { 17, 0, 0, 0, 'R', 1 };
@@ -128,11 +143,11 @@ static void fake_ime_serve(fake_ime* f, ime_sock s)
         if (!greeted) {
             if (head[4] != 'V' || len != 4 || body[0] != 1) break;
             greeted = 1;
-            if (f->focus_after_ms != 0) {
+            if (ways->focus_after_ms != 0) {
                 fake_ime_focus(s, 0);
-                if (f->focus_after_ms > 0) ime_sleep(f->focus_after_ms);
+                if (ways->focus_after_ms > 0) ime_sleep(ways->focus_after_ms);
             }
-            if (f->focus_after_ms >= 0) fake_ime_focus(s, 1);
+            if (ways->focus_after_ms >= 0) fake_ime_focus(s, 1);
             fake_ime_write(s, kCursor, sizeof(kCursor));
         }
         else if (head[4] == 'C') {
@@ -143,12 +158,12 @@ static void fake_ime_serve(fake_ime* f, ime_sock s)
             snprintf(code, sizeof(code), "%d", body[0]);
             fake_ime_note(f, 'K', code, strlen(code));
         }
-        else if (head[4] == 'Q' && len == 4 && !f->old) {
-            if (++asked == 2 && f->unconfirmed) break;
+        else if (head[4] == 'Q' && len == 4 && !ways->old) {
+            if (++asked == 2 && ways->unconfirmed) break;
             unsigned char a[29] = { 25, 0, 0, 0, 'A' };
             memcpy(a + 5, body, 4);
-            a[9] = (unsigned char)(asked == 2 ? f->lost : 0);
-            for (int i = 0; i < 16; ++i) a[13 + i] = (unsigned char)(f->impostor ? i : 0xa0 + i);
+            a[9] = (unsigned char)(asked == 2 ? ways->lost : 0);
+            for (int i = 0; i < 16; ++i) a[13 + i] = (unsigned char)(ways->impostor ? i : 0xa0 + i);
             fake_ime_write(s, kCursor, sizeof(kCursor)); /* other frames come in between */
             fake_ime_write(s, a, sizeof(a));
         }
@@ -164,28 +179,35 @@ IME_THREAD_MAIN(fake_ime_client_main)
     fake_ime* f = ((fake_ime_client*)arg)->ime;
     ime_sock s = ((fake_ime_client*)arg)->s;
     free(arg);
+    ime_lock(&f->lock);
+    fake_ime_ways ways = f->ways;
+    ime_unlock(&f->lock);
     for (;;) {
         char size[5] = { 0 }, request[256];
         if (fake_ime_read(s, size, 4) != 0) break;
         int len = (int)strtol(size, NULL, 16);
         if (len <= 0 || len >= (int)sizeof(request) || fake_ime_read(s, request, len) != 0) break;
         request[len] = '\0';
-        if (f->refuse) {
+        if (ways.refuse) {
             fake_ime_write(s, "FAIL0010device not found", 24);
             break;
         }
         fake_ime_write(s, "OKAY", 4);
         if (strncmp(request, "host:transport:", 15) == 0) {
+            ime_lock(&f->lock);
             snprintf(f->device, sizeof(f->device), "%s", request + 15);
+            ime_unlock(&f->lock);
             continue;
         }
         if (strcmp(request, "localabstract:modavd_ime") == 0) {
-            fake_ime_serve(f, s);
+            fake_ime_serve(f, &ways, s);
         }
         else if (strcmp(request, "exec:dumpsys activity service org.modavd.ime/.HostImeService modavd-id") == 0) {
             static const char kDump[] = "SERVICE org.modavd.ime/.HostImeService 1a2b pid=1918 user=0\n  Client:\n"
                                         "    ModAVDIme a0a1a2a3a4a5a6a7a8a9aaabacadaeaf\n";
+            ime_lock(&f->lock);
             ++f->dumps;
+            ime_unlock(&f->lock);
             fake_ime_write(s, kDump, (int)sizeof(kDump) - 1);
         }
         break;
@@ -240,6 +262,7 @@ static ime_sock fake_ime_loopback(int port, struct sockaddr_in* addr)
 static int fake_ime_start(fake_ime* f)
 {
     memset(f, 0, sizeof(*f));
+    ime_mutex_init(&f->lock);
     struct sockaddr_in addr;
     ime_socklen len = sizeof(addr);
     f->listener = fake_ime_loopback(0, &addr);
@@ -249,6 +272,14 @@ static int fake_ime_start(fake_ime* f)
     }
     f->port = ntohs(addr.sin_port);
     return ime_start(&f->server, fake_ime_server_main, f) ? 0 : -1;
+}
+
+/* For the connections from now on. */
+static void fake_ime_set(fake_ime* f, fake_ime_ways ways)
+{
+    ime_lock(&f->lock);
+    f->ways = ways;
+    ime_unlock(&f->lock);
 }
 
 static void fake_ime_stop(fake_ime* f)

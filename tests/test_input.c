@@ -633,11 +633,11 @@ static void test_text_new_engine(void)
         mx_test_ime_adb_port = ime->port;
         CHECK_EQ(modavd_input_text(h, "\xe5\x90\x95 a"), MODAVD_OK);
         CHECK_EQ(modavd_input_text(h, "b"), MODAVD_OK);
-        ime->unconfirmed = 1;
+        fake_ime_set(ime, (fake_ime_ways){ .unconfirmed = 1 });
         CHECK_EQ(modavd_input_text(h, "c"), MODAVD_E_NO_REPLY);
         int lines = g_con.count;
         CHECK_STR(g_con.lines[lines - 1], "ime status"); /* nothing on the keyboard */
-        ime->focus_after_ms = -1;
+        fake_ime_set(ime, (fake_ime_ways){ .focus_after_ms = -1 });
         CHECK_EQ(modavd_input_text(h, "d"), MODAVD_OK);
         CHECK_STR(g_con.lines[lines + 1], "event text d");
         CHECK_EQ(modavd_input_text(h, "\xe5\x90\x95"), MODAVD_E_UNSUPPORTED);
