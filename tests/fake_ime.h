@@ -56,6 +56,14 @@ static void ime_sleep(int ms)
 }
 #endif
 
+/* The library may hang up while this still writes: no SIGPIPE here, but leave the signal alone for the library's own
+ * writes, which must not raise it either. */
+#if defined(MSG_NOSIGNAL)
+#define IME_SEND_FLAGS MSG_NOSIGNAL
+#else
+#define IME_SEND_FLAGS 0
+#endif
+
 #define FAKE_IME_CONNECTIONS 32
 
 /* How it behaves towards the next connections, see fake_ime_set(). */
@@ -103,7 +111,7 @@ static void fake_ime_write(ime_sock s, const void* data, int len)
 {
     for (int at = 0; at < len;) {
         int part = len - at > 7 ? 7 : len - at;
-        int n = (int)send(s, (const char*)data + at, part, 0);
+        int n = (int)send(s, (const char*)data + at, part, IME_SEND_FLAGS);
         if (n <= 0) return;
         at += n;
     }
@@ -226,6 +234,10 @@ IME_THREAD_MAIN(fake_ime_server_main)
     while (f->count < FAKE_IME_CONNECTIONS) {
         ime_sock s = accept(f->listener, NULL, NULL);
         if (s == IME_BAD_SOCK) break;
+#if defined(SO_NOSIGPIPE)
+        int one = 1;
+        setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
         char first;
         /* fake_ime_stop() connects and says nothing. */
         if (recv(s, &first, 1, MSG_PEEK) <= 0) {
