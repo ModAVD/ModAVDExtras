@@ -90,6 +90,50 @@ class StillPicture(unittest.TestCase):
         self.assertEqual(run.SAMPLES[-1]["stderr"], "device offline")
 
 
+class ProbeAlone(unittest.TestCase):
+    PROBE = "org.modavd.extrasprobe/org.modavd.extrasprobe.Probe#%d"
+
+    def show(self, *screens):
+        """Each screen is what SurfaceFlinger reports for one start of the Probe."""
+        guest = run.Guest()
+        starts = []
+
+        def start(**options):
+            starts.append(options)
+            guest.token += 1
+            return 480, 800
+
+        def adb(*args):
+            self.assertEqual(args, ("shell", "dumpsys", "SurfaceFlinger"))
+            names = screens[len(starts)-1]
+            return ("  Output Layers\n" + "".join(
+                f"  - Output Layer 0x7ba1bdaff25{i}({name})\n        Region visibleRegion (this=0x7ba1, count=1)\n"
+                for i, name in enumerate(names)) + " StatusBar#87\n").encode()
+
+        clock = [0]
+        fake_time = mock.Mock(monotonic=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0]+s))
+        with mock.patch.multiple(run, adb=adb, record=mock.Mock(), time=fake_time), \
+                mock.patch.object(guest, "start", start):
+            self.record = run.record
+            return guest.show(phase=1), starts
+
+    def test_alone_at_once(self):
+        size, starts = self.show([self.PROBE % 108])
+        self.assertEqual((size, starts), ((480, 800), [{"phase": 1}]))
+        self.record.assert_not_called()
+
+    def test_bars_or_black_screen_start_it_again(self):
+        bars = [self.PROBE % 179, "StatusBar#116", "Taskbar#84"]
+        _, starts = self.show(bars, [], [self.PROBE % 181])
+        self.assertEqual(starts, [{"phase": 1}]*3)
+        self.assertEqual([call.kwargs["layers"] for call in self.record.call_args_list],
+                         [[self.PROBE[:-3], "StatusBar", "Taskbar"], []])
+
+    def test_something_else_alone_is_not_the_probe(self):
+        with self.assertRaisesRegex(run.EnvironmentNotReady, "not alone on the screen: .*Launcher"):
+            self.show(*[["com.google.android.apps.nexuslauncher/Launcher#118"]]*3)
+
+
 class EdgeInputDiagnostics(unittest.TestCase):
     def run_edge(self, up_action):
         with tempfile.TemporaryDirectory() as folder:
