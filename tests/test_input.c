@@ -12,7 +12,10 @@
 #include <string.h>
 
 #include "fake_frame.h"
+#include "fake_ime.h"
 #include "modavd_extras.h"
+
+extern int mx_test_ime_adb_port; /* mx_internal.h */
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -98,6 +101,7 @@ static struct {
     test_flag event_key;  /* the console has "event key" */
     test_flag bad_token; /* answer KO to "auth" */
     test_flag refuse;    /* answer KO to everything but "auth" and the two questions below */
+    test_flag no_ime;     /* the console has no "ime", as on ModAVD's new engine */
     test_flag ime_active; /* "ime status": the host input method is connected and a text field has the focus */
 } g_con;
 
@@ -201,6 +205,9 @@ static void serve_client(sock_t c)
             }
             else if (strcmp(last, "event key") == 0) {
                 reply = "KO: usage: event key <code> <0|1>\r\n";
+            }
+            else if (g_con.no_ime && strncmp(last, "ime ", 4) == 0) {
+                reply = "KO: unknown command, try 'help'\r\n";
             }
             else if (strcmp(last, "ime status") == 0) {
                 reply = g_con.ime_active ? "connected=1\r\nversion=1\r\ntextmode=0\r\nactive=1\r\nOK\r\n"
@@ -611,6 +618,43 @@ static void test_keys_and_text_old_emulator(void)
     stop_console();
 }
 
+/* ModAVD's new engine has no "ime" on the console: text goes to the input method directly. ASCII falls back to the
+ * keyboard when that takes nothing, but not when a part of it may have arrived. */
+static void test_text_new_engine(void)
+{
+    fake_frame f;
+    modavd_handle h = open_fake(&f);
+    if (!h) {
+        return;
+    }
+    g_con.no_ime = 1;
+    fake_ime* ime = (fake_ime*)malloc(sizeof(*ime));
+    if (ime && fake_ime_start(ime) == 0) {
+        mx_test_ime_adb_port = ime->port;
+        CHECK_EQ(modavd_input_text(h, "\xe5\x90\x95 a"), MODAVD_OK);
+        CHECK_EQ(modavd_input_text(h, "b"), MODAVD_OK);
+        ime->unconfirmed = 1;
+        CHECK_EQ(modavd_input_text(h, "c"), MODAVD_E_NO_REPLY);
+        int lines = g_con.count;
+        CHECK_STR(g_con.lines[lines - 1], "ime status"); /* nothing on the keyboard */
+        ime->focus_after_ms = -1;
+        CHECK_EQ(modavd_input_text(h, "d"), MODAVD_OK);
+        CHECK_STR(g_con.lines[lines + 1], "event text d");
+        CHECK_EQ(modavd_input_text(h, "\xe5\x90\x95"), MODAVD_E_UNSUPPORTED);
+        fake_ime_stop(ime);
+        CHECK_STR(ime->got, "C\xe5\x90\x95 a|Cb|Cc|");
+        /* the adb server is gone */
+        CHECK_EQ(modavd_input_text(h, "\xe5\x90\x95"), MODAVD_E_UNSUPPORTED);
+        CHECK_EQ(modavd_input_text(h, "e"), MODAVD_OK);
+        CHECK_STR(g_con.lines[g_con.count - 1], "event text e");
+        mx_test_ime_adb_port = 0;
+    }
+    free(ime);
+    modavd_close(h);
+    fake_frame_destroy(&f);
+    stop_console();
+}
+
 /* An emulator with "event key": every key is a real press and release. */
 static void test_keys_new_emulator(void)
 {
@@ -935,6 +979,7 @@ int main(void)
     test_touch_session();
     test_key_and_text_commands();
     test_keys_and_text_old_emulator();
+    test_text_new_engine();
     test_keys_new_emulator();
     test_no_reply();
     test_refused_token();

@@ -218,7 +218,9 @@ MODAVD_API int modavd_key(modavd_handle h, int display, int android_keycode, int
  * characters except '\t' are MODAVD_E_INVALID.
  * - While a text field has the focus and ModAVD's host input method
  *   (org.modavd.ime, installed by ModAVD) is the current one, the text goes
- *   to the field as it is, in any language.
+ *   to the field as it is, in any language. On ModAVD's new engine this needs
+ *   version 1.2.0 of it and the copy of this library in ModAVD's own folder;
+ *   MODAVD_OK then means that the field was given all of the text.
  * - Otherwise printable ASCII is typed on the emulator's keyboard (a US layout),
  *   paced one character at a time to reduce guest queue overflow, about 8-16 ms
  *   per character (Windows' timer granularity is about 15.6 ms, so 100
@@ -226,7 +228,8 @@ MODAVD_API int modavd_key(modavd_handle h, int display, int android_keycode, int
  *   until this call finishes. The console can acknowledge acceptance without
  *   confirming delivery: MODAVD_OK does not guarantee every character reached
  *   a stalled or overloaded guest.
- * MODAVD_E_UNSUPPORTED: text beyond ASCII and no such text field; nothing was typed. */
+ * MODAVD_E_UNSUPPORTED: text beyond ASCII and no such text field; nothing was typed.
+ * MODAVD_E_IO, MODAVD_E_NO_REPLY: a part may have arrived; do not send it again blindly. */
 MODAVD_API int modavd_input_text(modavd_handle h, const char* utf8);
 
 #ifdef __cplusplus

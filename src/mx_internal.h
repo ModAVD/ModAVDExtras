@@ -171,12 +171,31 @@ int mx_text_keyboard_command(char* buf, size_t cap, const char** text);
  * a line end was taken, or at the end of the text), -1 if it does not fit. */
 int mx_text_commit_command(char* buf, size_t cap, const char** text, int* newline);
 
+/* How many bytes of text to take at once: up to a line end, at most max, and
+ * whole UTF-8 sequences. 0 only in front of a line end or at the end. */
+size_t mx_text_piece(const char* text, size_t max);
+
 struct mx_input; /* lock, console session and pressed contacts of one handle */
 /* MODAVD_CAP_KEY when the console has "event key", else 0. Asks the console once per session. */
 uint32_t mx_input_capabilities(struct mx_input* in);
 struct mx_input* mx_input_create(int console_port);
 /* Lifts the contacts still down, closes the session and frees. */
 void mx_input_destroy(struct mx_input* in);
+
+/* ---- ime.c ---- */
+#define MX_ADB_PORT_DEFAULT 20050 /* ModAVD's adb server when mas-avd.json names no other */
+/* The port of ModAVD's adb server in the text of a mas-avd.json. */
+int mx_adb_port_of(const char* metadata);
+/* The same for the ModAVD folder this library is in, 0 when it is in none. */
+int mx_ime_adb_port(void);
+/* Types into the focused text field of an instance of the new engine through
+ * ModAVD's host input method. wait_focus: give a tap just before a moment to
+ * move the focus. MODAVD_OK: the field has all of it. MODAVD_E_UNSUPPORTED: no
+ * way there or no text field, nothing was typed. MODAVD_E_IO, MODAVD_E_NO_REPLY:
+ * a part may be missing, so do not type it again. */
+int mx_ime_type(int adb_port, int console_port, const char* utf8, int wait_focus);
+/* Tests only: when not 0, what mx_ime_adb_port() returns. */
+extern int mx_test_ime_adb_port;
 
 /* ---- core.c ---- */
 struct modavd_instance {
