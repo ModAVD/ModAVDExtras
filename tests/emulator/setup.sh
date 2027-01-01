@@ -3,7 +3,12 @@
 set -euo pipefail
 test "${GITHUB_ACTIONS:-}" = true && test "${RUNNER_OS:-}" = Linux
 test -c /dev/kvm
-sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+# A rule, not setfacl: the runner resets the device when an emulator exits, and
+# the next one then could not open it.
+echo 'KERNEL=="kvm", MODE="0666"' | sudo tee /etc/udev/rules.d/99-extras-kvm.rules
+sudo udevadm control --reload-rules
+sudo udevadm trigger --name-match=kvm --settle
+test -r /dev/kvm && test -w /dev/kvm
 # Recent hosted runner images omit libpulse, required even for the headless emulator binary.
 sudo apt-get update -qq
 sudo apt-get install -y --no-install-recommends libpulse0

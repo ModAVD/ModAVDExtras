@@ -54,8 +54,8 @@ def check(condition, message):
         raise OracleFailure(message)
 
 
-def command(*args, **kwargs):
-    return sp.run(args, check=True, stdout=sp.PIPE, stderr=sp.PIPE, timeout=60, **kwargs).stdout
+def command(*args, timeout=60, **kwargs):
+    return sp.run(args, check=True, stdout=sp.PIPE, stderr=sp.PIPE, timeout=timeout, **kwargs).stdout
 
 
 def adb(*args):
@@ -536,6 +536,16 @@ def require_guest_pattern(w, h, expected, label):
         raise OracleFailure(f"{label}: stable guest bitmap differs from intended pattern")
 
 
+def composed_layers():
+    """The layers Android really puts on the screen, from SurfaceFlinger.
+
+    The window manager is not enough: it called the Probe visible while the
+    screen stayed black, and the bars hidden while they were still drawn.
+    """
+    dump = adb("shell", "dumpsys", "SurfaceFlinger").decode(errors="replace")
+    return re.findall(r"(?m)^\s*- Output Layer 0x[0-9a-f]+\((.+)#\d+\)", dump)
+
+
 class Guest:
     def __init__(self):
         self.token = 0
@@ -546,7 +556,28 @@ class Guest:
         prefix = f"{self.token} {kind} "
         return [line[len(prefix):] for line in data.splitlines() if line.startswith(prefix)]
 
-    def show(self, phase=0, moving=False, landscape=False, boundary=False):
+    def show(self, **options):
+        """Start the Probe until it alone is on the screen, at most three times.
+
+        Android sometimes leaves a bar over the Probe, or never shows the Probe
+        at all. Waiting does not end that, starting the Probe again does. This
+        looks at Android only, never at the picture the library has to match.
+        """
+        for _ in range(3):
+            size = self.start(**options)
+            layers = []
+
+            def alone():
+                layers[:] = composed_layers()
+                return True if len(layers) == 1 and APP in layers[0] else None
+            try:
+                poll(alone, 10, "not alone")
+                return size
+            except OracleFailure:
+                record("probe-not-alone", token=self.token, layers=layers)
+        raise EnvironmentNotReady(f"environment not ready: the Probe is not alone on the screen: {layers}")
+
+    def start(self, phase=0, moving=False, landscape=False, boundary=False):
         self.token += 1
         adb("shell", "am", "start", "-S", "-W", "-n", APP + "/.Probe",
             "--es", "token", str(self.token), "--ei", "phase", str(phase),
@@ -1257,7 +1288,13 @@ def edge_check(lib, guest, index):
              "host_clock": "monotonic_ns", "calls": []}
     try:
         capture_layout(lib, handle, w, h)
+        # Lift at once and read both events afterwards. Android takes a press at
+        # the bottom center that lasts 400 ms for a long press on its navigation
+        # handle and cancels ours, and on a slow runner only seeing the press in
+        # logcat took up to 1034 ms. Turning assist_long_press_home_enabled off
+        # or raising long_press_timeout does not stop it.
         check(edge_api_call(trace, "down", lib.touch_down_, handle, 0, 0, x, y, 512) == OK, f"edge down {x},{y}")
+        check(edge_api_call(trace, "up", lib.touch_up_, handle, 0, 0) == OK, f"edge up {x},{y}")
         down = next_event(guest, "T", cursor, lambda e: e[0] in (0, 1, 3, 5, 6), "edge down")
         trace["host_down_observed_ns"] = time.monotonic_ns()
         trace["guest_down"] = down
@@ -1266,7 +1303,6 @@ def edge_check(lib, guest, index):
         ax, ay, pressure = down[2][pointer]
         check(abs(ax-x) <= 0.25 and abs(ay-y) <= 0.25 and abs(pressure-0.5) <= 0.03,
               f"edge {index}: received {(ax,ay,pressure)}, expected {(x,y,0.5)}")
-        check(edge_api_call(trace, "up", lib.touch_up_, handle, 0, 0) == OK, f"edge up {x},{y}")
         up = next_event(guest, "T", cursor, lambda e: e[0] in (0, 1, 3, 5, 6), "edge up")
         trace["host_up_observed_ns"] = time.monotonic_ns()
         trace["guest_up"] = up
@@ -1445,9 +1481,6 @@ class HeldHandle:
 class Emulator:
     def __init__(self, avd, name):
         self.path = OUT / (name + "-emulator.log")
-        # The hosted runner can reset the KVM device ACL when an emulator
-        # exits. Re-grant only this CI runner UID and verify before each boot.
-        command("sudo", "setfacl", "-m", f"u:{os.getuid()}:rw", "/dev/kvm")
         log(command("emulator", "-accel-check").decode().strip())
         self.output = self.path.open("wb")
         self.proc = sp.Popen(["emulator", "@" + avd, "-port", str(PORT), "-no-window",
@@ -1482,6 +1515,11 @@ class Emulator:
             adb("shell", "wm", "dismiss-keyguard")
             adb("shell", "input", "keyevent", "82")
             adb("install", "-r", str(OUT / "probe.apk"))
+            # sys.boot_completed comes before Android has delivered its boot
+            # broadcasts. Until then it can redraw the Probe once more: a touch
+            # found no window, and the status bar stayed on the screen although
+            # the window manager called it hidden. 12 s on average, 39 s at most.
+            command("adb", "-s", SERIAL, "shell", "am", "wait-for-broadcast-idle", timeout=180)
         except (OracleFailure, sp.SubprocessError, OSError) as exc:
             # Includes an adb TimeoutExpired at ANY stage of boot. This is a
             # boot/setup failure, not a capture or input oracle failure.
@@ -1612,7 +1650,7 @@ def main():
                                 "frame-number", "direct-frame-number", "direct-timestamp-us"},
                   f"missing mutant receipts: {REDS}")
             raise SystemExit("Deliberately failing CI after all eleven wrong-result mutations were detected")
-        check(sum(row["scenario"] not in ("guest-frame-stable", "legacy-frame-tear", "adb-failure") for row in SAMPLES) >= 8,
+        check(sum(row["scenario"] not in ("guest-frame-stable", "legacy-frame-tear", "adb-failure", "probe-not-alone") for row in SAMPLES) >= 8,
               "missing scenario receipts")
         log("ALL E2E CHECKS PASSED (stock emulator, legacy frame counter)")
     except BootFailure as exc:
