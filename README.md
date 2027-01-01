@@ -13,7 +13,7 @@
 
 ## 这是什么
 
-一个 C 库：从 [ModAVD](https://github.com/ModAVD/ModAVD) 实例直接取画面，在宿主这边点击、按键和打字，不经 adb。给自动化框架接入用，MAA（v6.23.0 起）和 MaaFramework 已经接入。用 MAA 的照[用 MAA 连 ModAVD](https://modavd.github.io/guide/maa) 设置。
+一个 C 库：从 [ModAVD](https://github.com/ModAVD/ModAVD) 实例直接取画面，在宿主这边点击、按键和打字，不启动 adb 程序。给自动化框架接入用，MAA（v6.23.0 起）和 MaaFramework 已经接入。用 MAA 的照[用 MAA 连 ModAVD](https://modavd.github.io/guide/maa) 设置。
 
 - 画面来自模拟器自己的共享内存。ModAVD 管理器开机时带启动参数 `-share-vid`，模拟器把每一帧写进一块按控制台端口命名的共享内存。
   - Windows 上叫 `SHM_videmulator<端口>`，Linux、macOS 上叫 `videmulator<端口>`；
@@ -27,8 +27,8 @@
 - 点击走模拟器控制台的 `event send`，发标准的多点触控事件（槽位、跟踪编号、坐标、压力），到达模拟器自己的虚拟触屏：安卓看到的是屏幕上的手指，和在模拟器窗口里点一样，不是应用注入的事件，客体里也不用装东西。最多 10 根手指。
 - 按键和文字也走控制台（接口版本 3）：
   - 按键（`modavd_key`，安卓 KEYCODE）：控制台有 `event key` 命令时（`MODAVD_CAP_KEY`），按的是模拟器键盘上的键，返回、主页、多任务这些也在内。ModAVD 新引擎没有这条命令，只有能打出字符的键可用。
-  - 文字（`modavd_input_text`，UTF-8）：控制台有 `ime` 命令、编辑框有焦点、ModAVD 的宿主输入法在用时，原样交给编辑框，任意语言；否则 ASCII 用键盘打。两样都不满足时返回 `MODAVD_E_UNSUPPORTED`，什么都不打。ModAVD 新引擎没有 `ime` 命令，只能打 ASCII。
-- 库**不自己退回 adb**：出错时返回错误码，让调用方按自己的规则换别的办法。
+  - 文字（`modavd_input_text`，UTF-8）：控制台有 `ime` 命令、编辑框有焦点、ModAVD 的宿主输入法在用时，原样交给编辑框，任意语言；否则 ASCII 用键盘打。两样都不满足时返回 `MODAVD_E_UNSUPPORTED`，什么都不打。ModAVD 新引擎没有 `ime` 命令，库直接连实例里的宿主输入法（ModAVDHostIME 1.2.0 起）：借用 ModAVD 自己的 adb 服务到达它的套接字，端口按库所在的 ModAVD 目录里的 `mas-avd.json` 取，所以要用 `extras\` 里的那份库。发送前先核对对面确实是它，返回 `MODAVD_OK` 表示输入法已把全部文字交给编辑框。
+- 库**不自己退回 adb**（不调用 `adb shell input`）：出错时返回错误码，让调用方按自己的规则换别的办法。
 - 控制台出问题时分两种（接口版本 4）：`MODAVD_E_NOT_FOUND` 是端口连不上，模拟器没在运行；`MODAVD_E_NO_REPLY` 是连上了但没有回应，模拟器卡住了，或者正在崩溃退出。以前这两种都是 `MODAVD_E_NOT_FOUND`。原因也写进 `modavd_set_log()` 的日志。
 - 只依赖系统库：Windows 上是 `KERNEL32`、`WS2_32`，C 运行库静态链接；POSIX 上是 `shm_open`、`mmap` 和套接字。
 

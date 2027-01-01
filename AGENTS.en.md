@@ -19,7 +19,7 @@ For the general rules (language, commit messages, attribution, privacy, how to t
 
 - The license is LGPL-3.0-or-later, and only code written for this project is accepted. Do not copy, rewrite or translate code from GPL or AGPL projects (for example MaaCore) into it; to refer to something, use the AOSP emulator source, public Android and Linux headers, or write it from the behavior, and say in the PR what you referred to.
 - `include/modavd_extras.h` is a public promise: functions and fields are only added, never removed, and when you add one, increase `MODAVD_API_VERSION` by one. The `size` field at the start of a struct must not change.
-- The library does not fall back to adb by itself; it returns an error code.
+- The library does not fall back to adb by itself and starts no adb program; it returns an error code. Only `src/ime.c` uses an adb server: the host input method of the new engine cannot be reached in another way.
 - The exports of the compatibility shim must stay as they are: only the four screenshot functions, no input functions. `tests/test_shim.c` checks this.
 - A change users can see comes with `changelog.d/<name>.<feat|fix|change|remove>.md`, with two lines: Chinese, then English; changes that only touch development, tests, CI or documentation need none.
 - `README.md` and `README.en.md`, `CONTRIBUTING.md` and `CONTRIBUTING.en.md`, and `AGENTS.md` and `AGENTS.en.md` are the Chinese and the English of the same document: if you change one, change the other in the same PR.

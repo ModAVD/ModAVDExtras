@@ -13,7 +13,7 @@
 
 ## What this is
 
-A C library that takes frames straight from a [ModAVD](https://github.com/ModAVD/ModAVD) instance and clicks, presses keys and types on the host side, without adb. It is meant for automation frameworks; MAA (from v6.23.0) and MaaFramework already use it. If you use MAA, set it up as in [Connect MAA to ModAVD](https://modavd.github.io/en/guide/maa).
+A C library that takes frames straight from a [ModAVD](https://github.com/ModAVD/ModAVD) instance and clicks, presses keys and types on the host side, without starting an adb program. It is meant for automation frameworks; MAA (from v6.23.0) and MaaFramework already use it. If you use MAA, set it up as in [Connect MAA to ModAVD](https://modavd.github.io/en/guide/maa).
 
 - Frames come from the emulator's own shared memory. The ModAVD manager starts instances with the launch option `-share-vid`, and the emulator writes every frame into a shared memory region named after its console port.
   - The region is `SHM_videmulator<port>` on Windows and `videmulator<port>` on Linux and macOS.
@@ -27,8 +27,8 @@ A C library that takes frames straight from a [ModAVD](https://github.com/ModAVD
 - Clicks go through the emulator console's `event send` as standard multi-touch events (slot, tracking id, position, pressure) to the emulator's own virtual touch screen. Android sees fingers on the screen, as with a click in the emulator window; these are not events injected by an app, and nothing has to be installed in the guest. Up to 10 contacts.
 - Keys and text go through the console too (API version 3):
   - Keys (`modavd_key`, Android KEYCODE): when the console has the command `event key` (`MODAVD_CAP_KEY`), this presses a key of the emulator's keyboard, BACK, HOME and APP_SWITCH included. ModAVD's new engine does not have this command; only the keys that type a character work there.
-  - Text (`modavd_input_text`, UTF-8): when the console has the command `ime`, a text field has focus and ModAVD's host input method is active, the text is handed to the field as is, in any language; otherwise ASCII is typed on the keyboard. When neither is possible it returns `MODAVD_E_UNSUPPORTED` and types nothing. ModAVD's new engine does not have the `ime` command, so only ASCII can be typed there.
-- The library **never falls back to adb by itself**: on failure it returns an error code and the caller switches to another method by its own rules.
+  - Text (`modavd_input_text`, UTF-8): when the console has the command `ime`, a text field has focus and ModAVD's host input method is active, the text is handed to the field as is, in any language; otherwise ASCII is typed on the keyboard. When neither is possible it returns `MODAVD_E_UNSUPPORTED` and types nothing. ModAVD's new engine does not have the `ime` command, so the library connects to the host input method in the instance directly (ModAVDHostIME 1.2.0 and later): it reaches that socket through ModAVD's own adb server, whose port it reads from `mas-avd.json` in the ModAVD folder the library is in, so use the copy in `extras\`. It checks who is at the other end before it sends anything, and `MODAVD_OK` means that the input method handed all of the text to the field.
+- The library **never falls back to adb by itself** (it does not run `adb shell input`): on failure it returns an error code and the caller switches to another method by its own rules.
 - Console problems come as two codes (API version 4): `MODAVD_E_NOT_FOUND` means the port cannot be connected to, so the emulator is not running; `MODAVD_E_NO_REPLY` means it connected but got no answer, so the emulator is stalled or crashing right now. Both used to be `MODAVD_E_NOT_FOUND`. The reason also goes to the `modavd_set_log()` log.
 - It depends only on system libraries: `KERNEL32` and `WS2_32` on Windows, with the C runtime linked statically; `shm_open`, `mmap` and sockets on POSIX.
 
