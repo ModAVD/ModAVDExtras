@@ -46,7 +46,7 @@ typedef int mx_socket;
 #define MX_SEND_FLAGS 0
 #endif
 
-#define MX_IME_STEP_MS 5000  /* for one answer; the input method gives a handshake as long */
+#define MX_IME_SEND_MS 5000  /* for one write, and for the answer after the text */
 #define MX_IME_FOCUS_MS 400  /* a tap on a field and the text can come so close that the focus has not moved yet */
 #define MX_IME_KEY_MS 200    /* ENTER takes a longer way through the app than text: what follows it waits this long */
 #define MX_IME_PAYLOAD_MAX 65536
@@ -54,6 +54,7 @@ typedef int mx_socket;
 #define MX_IME_ID_SIZE 16
 
 int mx_test_ime_adb_port = 0;
+int mx_ime_ready_ms = 5000;
 
 static uint64_t now_ms(void)
 {
@@ -133,7 +134,12 @@ static FILE* open_metadata(void)
     if (!dladdr((void*)&mx_test_ime_adb_port, &info) || !info.dli_fname) {
         return NULL;
     }
-    int n = snprintf(path, sizeof(path), "%s", info.dli_fname);
+    char* full = realpath(info.dli_fname, NULL); /* dli_fname may be relative, as dlopen() got it */
+    if (!full) {
+        return NULL;
+    }
+    int n = snprintf(path, sizeof(path), "%s", full);
+    free(full);
     if (n <= 0 || (size_t)n >= sizeof(path)) {
         return NULL;
     }
@@ -242,6 +248,12 @@ static int write_all(mx_socket s, const void* data, size_t len)
 
 static mx_socket dial(int port)
 {
+#ifdef _WIN32
+    /* Windows tries a refused loopback connection again for two seconds. */
+    if (!mx_console_owner_pid(port)) {
+        return MX_BAD_SOCKET;
+    }
+#endif
     mx_socket s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == MX_BAD_SOCKET) {
         return s;
@@ -251,9 +263,9 @@ static mx_socket dial(int port)
     setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
 #ifdef _WIN32
-    DWORD tv = MX_IME_STEP_MS;
+    DWORD tv = MX_IME_SEND_MS;
 #else
-    struct timeval tv = { MX_IME_STEP_MS / 1000, 0 };
+    struct timeval tv = { MX_IME_SEND_MS / 1000, 0 };
 #endif
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof(tv));
     struct sockaddr_in addr;
@@ -270,24 +282,24 @@ static mx_socket dial(int port)
 
 /* One request to an adb server: four hex digits with its length, then the
  * request; the answer starts with OKAY or FAIL. */
-static int adb_request(mx_socket s, const char* request)
+static int adb_request(mx_socket s, const char* request, uint64_t deadline)
 {
     char line[256], status[4];
     int n = snprintf(line, sizeof(line), "%04x%s", (unsigned)strlen(request), request);
     if (n <= 0 || (size_t)n >= sizeof(line) || write_all(s, line, (size_t)n) != 0 ||
-        read_all(s, status, sizeof(status), now_ms() + MX_IME_STEP_MS) != 0) {
+        read_all(s, status, sizeof(status), deadline) != 0) {
         return -1;
     }
     return memcmp(status, "OKAY", 4) == 0 ? 0 : -1;
 }
 
 /* A connection to a service of the instance, or MX_BAD_SOCKET. */
-static mx_socket open_service(int adb_port, int console_port, const char* service)
+static mx_socket open_service(int adb_port, int console_port, const char* service, uint64_t deadline)
 {
     char transport[64];
     snprintf(transport, sizeof(transport), "host:transport:emulator-%d", console_port);
     mx_socket s = dial(adb_port);
-    if (s != MX_BAD_SOCKET && (adb_request(s, transport) != 0 || adb_request(s, service) != 0)) {
+    if (s != MX_BAD_SOCKET && (adb_request(s, transport, deadline) != 0 || adb_request(s, service, deadline) != 0)) {
         mx_close_socket(s);
         s = MX_BAD_SOCKET;
     }
@@ -346,11 +358,11 @@ static int read_frame(mx_socket s, uint8_t* fields, size_t cap, size_t* len, uin
 
 /* Q, then its A: everything sent before has reached the field, but for *lost
  * commands. F frames in between keep *active up to date. */
-static int ask(mx_socket s, uint32_t number, uint32_t* lost, uint8_t id[MX_IME_ID_SIZE], int* active)
+static int ask(mx_socket s, uint32_t number, uint32_t* lost, uint8_t id[MX_IME_ID_SIZE], int* active,
+               uint64_t deadline)
 {
     uint8_t f[8 + MX_IME_ID_SIZE];
     size_t len = 0;
-    uint64_t deadline = now_ms() + MX_IME_STEP_MS;
     put_u32(f, number);
     if (send_frame(s, 'Q', f, 4) != 0) {
         return -1;
@@ -379,17 +391,16 @@ static int hex_digit(char c)
 /* Any app can take the socket's name before the input method does and would
  * get what is typed. Android says which service is the real one: only that one
  * answers this dump, and apps may not ask for it. */
-static int read_identity(int adb_port, int console_port, uint8_t id[MX_IME_ID_SIZE])
+static int read_identity(int adb_port, int console_port, uint8_t id[MX_IME_ID_SIZE], uint64_t deadline)
 {
     static const char kMark[] = "ModAVDIme ";
     mx_socket s = open_service(adb_port, console_port,
-                               "exec:dumpsys activity service org.modavd.ime/.HostImeService modavd-id");
+                               "exec:dumpsys activity service org.modavd.ime/.HostImeService modavd-id", deadline);
     if (s == MX_BAD_SOCKET) {
         return -1;
     }
     char text[4096];
     size_t len = 0;
-    uint64_t deadline = now_ms() + MX_IME_STEP_MS;
     while (len < sizeof(text) - 1 && readable(s, deadline)) {
         int n = (int)recv(s, text + len, (int)(sizeof(text) - 1 - len), 0);
         if (n <= 0) {
@@ -417,13 +428,15 @@ static int read_identity(int adb_port, int console_port, uint8_t id[MX_IME_ID_SI
 
 /* V both ways, then F, and who is there. 1: a text field has the focus and the
  * real input method is at the other end; 0: nothing may be typed. */
-static int greet(mx_socket s, int adb_port, int console_port, int wait_focus)
+static int greet(mx_socket s, int adb_port, int console_port, int wait_focus, uint64_t deadline)
 {
     uint8_t f[16], id[MX_IME_ID_SIZE], real[MX_IME_ID_SIZE];
     size_t len = 0;
-    uint64_t deadline = now_ms() + MX_IME_STEP_MS;
     if (read_frame(s, f, sizeof(f), &len, deadline) != 'V' || len < 4 || get_u32(f) < 1) {
-        mx_log(MODAVD_LOG_INFO, "instance %d: its input method does not answer", console_port);
+        mx_log(MODAVD_LOG_WARN,
+               "instance %d: its input method does not answer. An old one does that while the instance's window is open: "
+               "restart the instance to update it",
+               console_port);
         return 0;
     }
     put_u32(f, 1);
@@ -431,8 +444,9 @@ static int greet(mx_socket s, int adb_port, int console_port, int wait_focus)
         return 0;
     }
     int active = -1;
+    uint64_t until = deadline;
     while (active != 1) {
-        int type = read_frame(s, f, sizeof(f), &len, deadline);
+        int type = read_frame(s, f, sizeof(f), &len, until);
         if (type < 0) {
             mx_log(MODAVD_LOG_INFO, "instance %d: no text field has the focus", console_port);
             return 0;
@@ -443,18 +457,18 @@ static int greet(mx_socket s, int adb_port, int console_port, int wait_focus)
             if (!active && !wait_focus) {
                 return 0;
             }
-            if (first) {
-                deadline = now_ms() + MX_IME_FOCUS_MS;
+            if (first && now_ms() + MX_IME_FOCUS_MS < deadline) {
+                until = now_ms() + MX_IME_FOCUS_MS;
             }
         }
     }
     uint32_t lost = 0;
-    if (ask(s, 1, &lost, id, &active) != 0) {
+    if (ask(s, 1, &lost, id, &active, deadline) != 0) {
         mx_log(MODAVD_LOG_WARN, "instance %d: its input method is too old for this; restart the instance to update it",
                console_port);
         return 0;
     }
-    if (read_identity(adb_port, console_port, real) != 0 || memcmp(id, real, sizeof(id)) != 0) {
+    if (read_identity(adb_port, console_port, real, deadline) != 0 || memcmp(id, real, sizeof(id)) != 0) {
         mx_log(MODAVD_LOG_WARN, "instance %d: cannot tell that ModAVD's input method is at the other end, sent nothing",
                console_port);
         return 0;
@@ -485,7 +499,7 @@ static int type_text(mx_socket s, int console_port, const char* utf8)
     uint8_t id[MX_IME_ID_SIZE];
     uint32_t lost = 0;
     int active = 1;
-    if (ask(s, 2, &lost, id, &active) != 0) {
+    if (ask(s, 2, &lost, id, &active, now_ms() + MX_IME_SEND_MS) != 0) {
         mx_log(MODAVD_LOG_WARN, "instance %d: its input method did not confirm the text", console_port);
         return MODAVD_E_NO_REPLY;
     }
@@ -505,13 +519,14 @@ int mx_ime_type(int adb_port, int console_port, const char* utf8, int wait_focus
     }
 #endif
     int rc = MODAVD_E_UNSUPPORTED;
-    mx_socket s = open_service(adb_port, console_port, "localabstract:modavd_ime");
+    uint64_t deadline = now_ms() + (uint64_t)mx_ime_ready_ms; /* for everything before the text */
+    mx_socket s = open_service(adb_port, console_port, "localabstract:modavd_ime", deadline);
     if (s == MX_BAD_SOCKET) {
         mx_log(MODAVD_LOG_INFO, "instance %d: cannot reach its input method through the adb server on port %d",
                console_port, adb_port);
     }
     else {
-        if (greet(s, adb_port, console_port, wait_focus)) {
+        if (greet(s, adb_port, console_port, wait_focus, deadline)) {
             rc = type_text(s, console_port, utf8);
         }
         mx_close_socket(s);

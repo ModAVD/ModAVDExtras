@@ -69,6 +69,7 @@ static void ime_sleep(int ms)
 /* How it behaves towards the next connections, see fake_ime_set(). */
 typedef struct fake_ime_ways {
     int focus_after_ms; /* a text field gets the focus that long after the greeting; -1: never */
+    int silent;         /* the adb server takes connections and says nothing */
     int refuse;         /* the adb server knows no such device */
     int impostor;       /* the one at the socket is not the input method */
     int old;            /* ends the connection on Q, as input methods before Q do */
@@ -196,6 +197,7 @@ IME_THREAD_MAIN(fake_ime_client_main)
         int len = (int)strtol(size, NULL, 16);
         if (len <= 0 || len >= (int)sizeof(request) || fake_ime_read(s, request, len) != 0) break;
         request[len] = '\0';
+        if (ways.silent) continue;
         if (ways.refuse) {
             fake_ime_write(s, "FAIL0010device not found", 24);
             break;

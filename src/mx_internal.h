@@ -196,6 +196,9 @@ int mx_ime_adb_port(void);
 int mx_ime_type(int adb_port, int console_port, const char* utf8, int wait_focus);
 /* Tests only: when not 0, what mx_ime_adb_port() returns. */
 extern int mx_test_ime_adb_port;
+/* How long mx_ime_type() may take in all before it sends the text. The input
+ * method gives a handshake 5 s; tests lower it. */
+extern int mx_ime_ready_ms;
 
 /* ---- core.c ---- */
 struct modavd_instance {

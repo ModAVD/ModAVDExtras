@@ -6,6 +6,8 @@
  * Copyright 2027 qiyinxi
  * SPDX-License-Identifier: LGPL-3.0-or-later
  */
+#include <time.h>
+
 #include "fake_ime.h"
 #include "mx_internal.h"
 
@@ -50,7 +52,7 @@ static void expect(const char* name, const fake_ime_ways* like, const char* text
                 f->dumps, dumps);
         ++g_failures;
     }
-    if (!like->refuse) {
+    if (!like->refuse && !like->silent) {
         CHECK(strcmp(f->device, "emulator-20010") == 0);
     }
     free(f);
@@ -61,6 +63,7 @@ static void test_text(void)
     static const fake_ime_ways ok = { 0 };
     static const fake_ime_ways late = { .focus_after_ms = 100 };
     static const fake_ime_ways never = { .focus_after_ms = -1 };
+    static const fake_ime_ways silent = { .silent = 1 };
     static const fake_ime_ways refuse = { .refuse = 1 };
     static const fake_ime_ways impostor = { .impostor = 1 };
     static const fake_ime_ways old = { .old = 1 };
@@ -80,12 +83,17 @@ static void test_text(void)
     CHECK(strstr(g_log, LU_BU) == NULL);
     CHECK(strstr(g_log, "too old") != NULL);
 
-    /* nobody listens on the port */
+    /* The caller waits no longer than that in all, and not at all when nobody listens. */
+    time_t start = time(NULL);
+    mx_ime_ready_ms = 300;
+    expect("adb server says nothing", &silent, LU_BU, 1, MODAVD_E_UNSUPPORTED, "", 0);
+    mx_ime_ready_ms = 5000;
     fake_ime* f = (fake_ime*)malloc(sizeof(*f));
     if (f && fake_ime_start(f) == 0) {
         fake_ime_stop(f);
-        CHECK(mx_ime_type(f->port, CONSOLE, LU_BU, 1) == MODAVD_E_UNSUPPORTED);
+        for (int i = 0; i < 3; ++i) CHECK(mx_ime_type(f->port, CONSOLE, LU_BU, 1) == MODAVD_E_UNSUPPORTED);
     }
+    CHECK(time(NULL) - start <= 2);
     free(f);
 }
 
