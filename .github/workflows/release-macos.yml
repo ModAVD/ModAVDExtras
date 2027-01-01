@@ -1,0 +1,54 @@
+name: Release macOS library
+
+on:
+  workflow_call:
+    inputs:
+      commit:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
+    outputs:
+      built:
+        description: "'true' once the library is uploaded; empty when the job failed or got no runner"
+        value: ${{ jobs.build.outputs.built }}
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: macos-15
+    # Build runtime limit; it does not reserve a hosted runner.
+    timeout-minutes: 20
+    continue-on-error: true
+    outputs:
+      built: ${{ steps.built.outputs.built }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - name: Build and test the platform library
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "-DMODAVD_EXTRAS_VERSION=$VERSION"
+          cmake --build build
+          ctest --test-dir build --output-on-failure
+          mkdir artifacts
+          cp "build/libmodavd_extras.dylib" artifacts/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-macos-15
+          path: artifacts
+          if-no-files-found: error
+          overwrite: true
+      - name: Report the uploaded library
+        id: built
+        shell: bash
+        run: echo "built=true" >> "$GITHUB_OUTPUT"

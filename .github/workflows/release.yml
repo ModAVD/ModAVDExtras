@@ -6,12 +6,16 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing vX.Y.Z tag (manual retry only)
+        description: Existing vX.Y.Z tag (manual retry, or macos_only for a published tag)
         required: true
         type: string
       build_macos:
         description: Build the optional macOS library (disable if no runner is available)
         default: true
+        type: boolean
+      macos_only:
+        description: Publish only the macOS library, as vX.Y.Z-macos, for a release that went out without it
+        default: false
         type: boolean
 
 permissions: {}
@@ -43,14 +47,30 @@ jobs:
         shell: bash
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
+          MACOS_ONLY: ${{ inputs.macos_only }}
         run: |
           set -euo pipefail
           args=()
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then args+=(--dispatch); fi
+          # A newer tag must not block the macOS library of a release that is already out.
+          if [[ "$MACOS_ONLY" == true ]]; then args+=(--any-order); fi
           python3 -B -I -X utf8 scripts/tag_release.py check "$TAG" "$GITHUB_REF" "$GITHUB_SHA" --output "$GITHUB_OUTPUT" "${args[@]}"
+      - name: Require a published release without the macOS library
+        if: inputs.macos_only
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          state=$(gh release view "$TAG" --repo "github.com/$GITHUB_REPOSITORY" --json isDraft,assets \
+            --jq '"\(.isDraft) \(any(.assets[]; .name == "libmodavd_extras.dylib"))"')
+          if [ "$state" != "false false" ]; then
+            echo "::error::$TAG must be published and must not already have the macOS library"; exit 1
+          fi
 
   windows:
-    if: github.repository == 'ModAVD/ModAVDExtras'
+    if: github.repository == 'ModAVD/ModAVDExtras' && !inputs.macos_only
     needs: check
     runs-on: windows-2025
     timeout-minutes: 20
@@ -84,7 +104,7 @@ jobs:
           if-no-files-found: error
 
   linux:
-    if: github.repository == 'ModAVD/ModAVDExtras'
+    if: github.repository == 'ModAVD/ModAVDExtras' && !inputs.macos_only
     needs: check
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -112,43 +132,60 @@ jobs:
           path: artifacts
           if-no-files-found: error
 
+  # GitHub gives up on a job that no macOS runner picks up within 15 minutes.
+  # Queue again up to three times (about an hour in all), then publish without it.
   macos:
-    if: github.repository == 'ModAVD/ModAVDExtras' && (github.event_name == 'push' || inputs.build_macos)
+    if: github.repository == 'ModAVD/ModAVDExtras' && (github.event_name == 'push' || inputs.build_macos || inputs.macos_only)
     needs: check
-    runs-on: macos-15
-    # Build runtime limit; it does not reserve a hosted runner.
-    timeout-minutes: 20
-    continue-on-error: true
     permissions:
       contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.check.outputs.commit }}
-          persist-credentials: false
-      - name: Build and test the platform library
-        shell: bash
-        env:
-          VERSION: ${{ needs.check.outputs.version }}
-        run: |
-          set -euo pipefail
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "-DMODAVD_EXTRAS_VERSION=$VERSION"
-          cmake --build build
-          ctest --test-dir build --output-on-failure
-          mkdir artifacts
-          cp "build/libmodavd_extras.dylib" artifacts/
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-macos-15
-          path: artifacts
-          if-no-files-found: error
+    uses: $/.github/workflows/release-macos.yml
+    with:
+      commit: ${{ needs.check.outputs.commit }}
+      version: ${{ needs.check.outputs.version }}
+
+  macos-retry-1:
+    if: >-
+      !cancelled() && github.repository == 'ModAVD/ModAVDExtras' &&
+      needs.macos.result != 'skipped' && needs.macos.outputs.built != 'true'
+    needs: [check, macos]
+    permissions:
+      contents: read
+    uses: $/.github/workflows/release-macos.yml
+    with:
+      commit: ${{ needs.check.outputs.commit }}
+      version: ${{ needs.check.outputs.version }}
+
+  macos-retry-2:
+    if: >-
+      !cancelled() && github.repository == 'ModAVD/ModAVDExtras' &&
+      needs.macos-retry-1.result != 'skipped' && needs.macos-retry-1.outputs.built != 'true'
+    needs: [check, macos-retry-1]
+    permissions:
+      contents: read
+    uses: $/.github/workflows/release-macos.yml
+    with:
+      commit: ${{ needs.check.outputs.commit }}
+      version: ${{ needs.check.outputs.version }}
+
+  macos-retry-3:
+    if: >-
+      !cancelled() && github.repository == 'ModAVD/ModAVDExtras' &&
+      needs.macos-retry-2.result != 'skipped' && needs.macos-retry-2.outputs.built != 'true'
+    needs: [check, macos-retry-2]
+    permissions:
+      contents: read
+    uses: $/.github/workflows/release-macos.yml
+    with:
+      commit: ${{ needs.check.outputs.commit }}
+      version: ${{ needs.check.outputs.version }}
 
   publish:
     # A missing optional job is fine, but a cancelled workflow is not a publish request.
     if: >-
       !cancelled() && github.repository == 'ModAVD/ModAVDExtras' &&
       needs.windows.result == 'success' && needs.linux.result == 'success'
-    needs: [check, windows, linux, macos]
+    needs: [check, windows, linux, macos, macos-retry-1, macos-retry-2, macos-retry-3]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -189,3 +226,49 @@ jobs:
           gh release create "$TAG" --repo "github.com/$GITHUB_REPOSITORY" --verify-tag \
             --title "ModAVDExtras $VERSION" --notes-file "$RUNNER_TEMP/notes.md" "$RUNNER_TEMP/dist/"*
           python3 -B -I -X utf8 scripts/tag_release.py verify-remote "$TAG" "$TARGET"
+
+  publish-macos:
+    # Published releases are immutable, so a late macOS library gets its own release.
+    # Without a built library the download fails, so the run does not end green with nothing published.
+    if: >-
+      !cancelled() && github.repository == 'ModAVD/ModAVDExtras' && inputs.macos_only &&
+      needs.check.result == 'success'
+    needs: [check, macos, macos-retry-1, macos-retry-2, macos-retry-3]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.check.outputs.commit }}
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-macos-15
+          path: ${{ runner.temp }}/dist
+      - name: Publish the macOS library beside the existing release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+          VERSION: ${{ needs.check.outputs.version }}
+          TARGET: ${{ needs.check.outputs.commit }}
+        run: |
+          set -euo pipefail
+          python3 -B -I -X utf8 scripts/tag_release.py verify-remote "$TAG" "$TARGET"
+          release_tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq -- "$TAG-macos" <<< "$release_tags"; then
+            echo "::error::$TAG-macos already exists"; exit 1
+          fi
+          python3 -X utf8 scripts/component_release.py --dist "$RUNNER_TEMP/dist" --asset libmodavd_extras.dylib
+          url="https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
+          printf '%s\n\n%s\n' \
+            "[$VERSION]($url) 的 macOS 库，由同一提交 $TARGET 编译。Windows 和 Linux 库在原版本里。" \
+            "The macOS library for [$VERSION]($url), built from the same commit $TARGET. The Windows and Linux libraries are in the original release." \
+            > "$RUNNER_TEMP/notes.md"
+          # The workflow token may not tag a commit whose workflow files differ from main,
+          # so the new tag points at main; the notes name the commit the library was built from.
+          gh release create "$TAG-macos" --repo "github.com/$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false \
+            --title "ModAVDExtras $VERSION (macOS)" --notes-file "$RUNNER_TEMP/notes.md" "$RUNNER_TEMP/dist/"*

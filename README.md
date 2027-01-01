@@ -124,7 +124,13 @@ git tag vX.Y.Z && git push origin vX.Y.Z
 
 `gh release create` 带附件时先建草稿再上传；若上传失败留下草稿，重跑前先删除草稿 Release，保留原 tag。
 
-CMake 默认版本只用于开发；CI 按标签传入 `MODAVD_EXTRAS_VERSION`。Windows 和 Linux 仍必须通过。若可选的 macOS 作业等不到构建机，取消那次发布，然后从 `main` 手动重跑 Release，填已有但未发布的标签，关闭 `build_macos`；没有 dylib 会写进公告。 本地复现正式 DLL 可用 `./build.ps1 -Version X.Y.Z`，填不带 `v` 的三段版本。
+CMake 默认版本只用于开发；CI 按标签传入 `MODAVD_EXTRAS_VERSION`。Windows 和 Linux 必须通过，macOS 可选。
+
+- macOS 作业失败或 15 分钟等不到构建机时，会自动重新排队，最多三次，合计约一小时。仍不成功就先发 Windows 和 Linux，公告里写明没带 macOS 库。
+- 不想等：取消那次发布，从 `main` 手动运行 Release，填已有但未发布的标签，关闭 `build_macos`。
+- 事后补 macOS 库：从 `main` 手动运行 Release，填缺 macOS 库的已发布标签，勾选 `macos_only`。已发布的版本不能再加文件，所以库会单独发在 `vX.Y.Z-macos`，由原版本的同一提交编译；新标签指向当时的 `main`，编译用的提交写在公告里。
+
+本地复现正式 DLL 可用 `./build.ps1 -Version X.Y.Z`，填不带 `v` 的三段版本。
 
 ## 许可证
 

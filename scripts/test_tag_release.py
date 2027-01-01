@@ -71,6 +71,19 @@ class TagReleaseTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "greater"):
             self.valid()
 
+    def test_any_order_allows_an_older_tag_but_keeps_the_other_checks(self):
+        root = self.git("rev-parse", "HEAD^")
+
+        def older(**options):
+            return release.validate("v1.0.0", "refs/heads/main", self.head, dispatch=True, **options)
+
+        with self.assertRaisesRegex(ValueError, "greater"):
+            older()
+        self.assertEqual(older(any_order=True), (root, None))
+        self.git("tag", "-f", "v1.0.0", self.git("commit-tree", "HEAD^{tree}", "-m", "side"))
+        with self.assertRaisesRegex(ValueError, "ancestor"):
+            older(any_order=True)
+
     def test_tagged_ancestor_can_release_when_main_advances(self):
         self.git("commit", "--quiet", "--allow-empty", "-m", "new main")
         self.git("update-ref", "refs/remotes/origin/main", "HEAD")
