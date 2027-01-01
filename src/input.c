@@ -279,6 +279,8 @@ int modavd_touch_release_all(modavd_handle h)
  *   focused text field through the host input method (org.modavd.ime, ModAVD
  *   0.35.0 and later). Any language; needs that input method to be the
  *   current one and a text field to have the focus ("ime status").
+ * ModAVD's new engine has only "event text" of these. Text reaches the host
+ * input method there over a connection of its own (ime.c).
  */
 
 /* The emulator's keyboard, as the guest reads it (/vendor/usr/keylayout/qwerty.kl of the
@@ -419,12 +421,10 @@ int mx_text_keyboard_command(char* buf, size_t cap, const char** text)
     return n;
 }
 
-int mx_text_commit_command(char* buf, size_t cap, const char** text, int* newline)
+size_t mx_text_piece(const char* p, size_t max)
 {
-    const char* p = *text;
     size_t len = 0;
-    *newline = 0;
-    while (p[len] && p[len] != '\n' && len < MX_COMMIT_CHUNK) {
+    while (p[len] && p[len] != '\n' && len < max) {
         ++len;
     }
     if (p[len] && p[len] != '\n') {
@@ -439,6 +439,14 @@ int mx_text_commit_command(char* buf, size_t cap, const char** text, int* newlin
             len = cut;
         }
     }
+    return len;
+}
+
+int mx_text_commit_command(char* buf, size_t cap, const char** text, int* newline)
+{
+    const char* p = *text;
+    size_t len = mx_text_piece(p, MX_COMMIT_CHUNK);
+    *newline = 0;
     int n = 0;
     if (len > 0) {
         n = snprintf(buf, cap, "ime commit %.*s", (int)len, p);
@@ -487,13 +495,17 @@ static int key_command_locked(struct mx_input* in)
     return in->key_cmd > 0;
 }
 
-/* 1 when the host input method is connected and a text field has the focus, 0 when not, or a MODAVD_E_* code. */
-static int ime_ready_locked(struct mx_input* in)
+/* 1 when the host input method is connected and a text field has the focus, 0 when not, or a MODAVD_E_* code.
+ * *command (may be NULL): whether the console has "ime" at all. */
+static int ime_ready_locked(struct mx_input* in, int* command)
 {
     char reply[512];
     int rc = query_locked(in, "ime status", reply, sizeof(reply));
     if (in->console.sock == -1) {
         return rc;
+    }
+    if (command) {
+        *command = strstr(reply, "connected=") != NULL;
     }
     return rc == MODAVD_OK && strstr(reply, "connected=1") && strstr(reply, "active=1");
 }
@@ -541,7 +553,7 @@ int modavd_key(modavd_handle h, int display, int android_keycode, int down)
             }
         }
         else if (is_editing_key(android_keycode)) {
-            int ready = ime_ready_locked(in);
+            int ready = ime_ready_locked(in, NULL);
             if (ready < 0) {
                 rc = ready;
             }
@@ -583,7 +595,19 @@ int modavd_input_text(modavd_handle h, const char* utf8)
     int rc = MODAVD_OK;
 
     mx_mutex_lock(&in->lock);
-    int ready = ime_ready_locked(in);
+    int command = 0;
+    int ready = ime_ready_locked(in, &command);
+    int adb_port = ready == 0 && !command ? mx_ime_adb_port() : 0;
+    if (adb_port) {
+        /* ASCII can also be typed on the keyboard, where there may be no text field at all: do not wait for one. */
+        rc = mx_ime_type(adb_port, in->port, utf8, !mx_text_is_keyboard(utf8));
+        if (rc != MODAVD_E_UNSUPPORTED) {
+            /* The field has it, or a part of it: not once more on the keyboard. */
+            mx_mutex_unlock(&in->lock);
+            return rc;
+        }
+        rc = MODAVD_OK;
+    }
     if (ready < 0) {
         rc = ready;
     }
