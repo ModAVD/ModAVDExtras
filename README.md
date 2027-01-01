@@ -16,7 +16,7 @@
 一个 C 库：从 [ModAVD](https://github.com/ModAVD/ModAVD) 实例直接取画面，在宿主这边点击、按键和打字，不启动 adb 程序。给自动化框架接入用，MAA（v6.23.0 起）和 MaaFramework 已经接入。用 MAA 的照[用 MAA 连 ModAVD](https://modavd.github.io/guide/maa) 设置。
 
 - 画面来自模拟器自己的共享内存。ModAVD 管理器开机时带启动参数 `-share-vid`，模拟器把每一帧写进一块按控制台端口命名的共享内存。
-  - Windows 上叫 `SHM_videmulator<端口>`，Linux、macOS 上叫 `videmulator<端口>`；
+  - Windows 上叫 `SHM_videmulator<端口>`，Linux、macOS 上叫 `/videmulator<端口>`；
   - 内容是 24 字节的头（宽、高、fps、帧号、时间戳），后面跟 BGRA 像素。
 - 库负责：
   - 按 adb 地址找到实例的控制台端口；
@@ -40,7 +40,7 @@
 | 平台 | 文件 | 情况 |
 |---|---|---|
 | Windows x64 | `modavd_extras.dll`、兼容外壳 `external_renderer_ipc.dll` | 随 ModAVD 整包提供，MAA 和 MaaFramework 直接使用 |
-| macOS arm64 | `libmodavd_extras.dylib` | 可选构建，有的版本不带；在官方 Android Emulator 上实测过截图 |
+| macOS arm64 | `libmodavd_extras.dylib` | 发版必备。Next 需要启用了共享画面的自编引擎。 |
 | Linux x64 | `libmodavd_extras.so` | CI 构建、单元测试及官方 Android Emulator 端到端测试 |
 
 ## 接口
@@ -68,6 +68,9 @@ if (modavd_open(&p, &h) == MODAVD_OK) {
 
 - 所有函数返回 `MODAVD_OK`（0）或负的 `MODAVD_E_*`。
 - Linux、macOS 上 `modavd_open` 默认先经控制台开流（`screenrecord webrtc start`），所以控制台要连得上、鉴权要能过；模拟器退出后旧的共享内存可能还在，不开流会拿到上次的旧画面。确定映射属于当前实例而且已经在开流的，带 `MODAVD_OPEN_NO_START` 跳过控制台。ModAVD 新引擎没有这条命令，要带这个标志。
+- macOS 和 Linux 的 Next 客户端先检查 `modavd_api_version() >= 5`，再用 `MODAVD_OPEN_NO_START | MODAVD_OPEN_WATCH`。把可信 SDK 中的 QEMU 绝对路径传给 `producer_path`。需要输入时，把隔离主目录中的私有令牌文件绝对路径传给 `console_token_path`（macOS 为 `runtime/next/home/.emulator_console_auth_token`），仅截图时传空指针。库会复制两个路径。每次读取都检查写入进程，进程退出后下次读取会释放旧映射并返回 `NOT_FOUND`，每秒最多尝试四次重连。每次鉴权都会检查接收连接的进程并重新读取令牌。断连时不会重发结果未知的操作。
+- 仅能传 v4 字段的客户端可以传 `modavd-next:/绝对路径/next.conf` 作为地址，并填写控制台端口。对于只传 `emulator-端口` 的客户端，集成程序可以只给目标子进程设置 `MODAVD_NEXT_PROFILE`，值为同一个文件的绝对路径。两种调用都传零标志位。库会验证端口和实例，直接接入现有画面并监视写入进程。不要全局设置该变量。
+- 绑定文件使用当前用户独占的普通文件，权限为 `0600`。按顺序写六行 UTF-8 文本，每行以 LF 结束。第一行为 `modavd-next-v1`，后五行依次为十进制控制台端口、实例编号、实例目录的十进制 `st_dev:st_ino`、工作区真实绝对路径和 QEMU 可执行文件真实绝对路径。连接器应从已验证的管理器读取这些值。重建实例后请重新导出。文件中无需写入令牌。
 - 结构体开头是 `size`，以后加字段不破坏旧的调用方。
 - `modavd_api_version()` 每加一个函数或错误码就加一，函数从不删。`modavd_capabilities()` 说明这个实例能做哪些事。
 - `modavd_frame_info` 里有帧号和时间戳：调用方可以据此跳过重复帧，也能分清「画面没变」和「模拟器卡住」。
@@ -124,7 +127,7 @@ git tag vX.Y.Z && git push origin vX.Y.Z
 
 `gh release create` 带附件时先建草稿再上传；若上传失败留下草稿，重跑前先删除草稿 Release，保留原 tag。
 
-CMake 默认版本只用于开发；CI 按标签传入 `MODAVD_EXTRAS_VERSION`。Windows 和 Linux 仍必须通过。若可选的 macOS 作业等不到构建机，取消那次发布，然后从 `main` 手动重跑 Release，填已有但未发布的标签，关闭 `build_macos`；没有 dylib 会写进公告。 本地复现正式 DLL 可用 `./build.ps1 -Version X.Y.Z`，填不带 `v` 的三段版本。
+CMake 的默认版本仅供开发。发版 CI 从标签传入 `MODAVD_EXTRAS_VERSION`，Windows、Linux 和 macOS 均须通过。构建失败可在 `main` 的 Release 页面用已有的未发布标签重试。本地复现可运行 `./build.ps1 -Version X.Y.Z`，填不带 `v` 的三段版本。
 
 ## 许可证
 

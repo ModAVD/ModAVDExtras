@@ -16,7 +16,7 @@
 A C library that takes frames straight from a [ModAVD](https://github.com/ModAVD/ModAVD) instance and clicks, presses keys and types on the host side, without starting an adb program. It is meant for automation frameworks; MAA (from v6.23.0) and MaaFramework already use it. If you use MAA, set it up as in [Connect MAA to ModAVD](https://modavd.github.io/en/guide/maa).
 
 - Frames come from the emulator's own shared memory. The ModAVD manager starts instances with the launch option `-share-vid`, and the emulator writes every frame into a shared memory region named after its console port.
-  - The region is `SHM_videmulator<port>` on Windows and `videmulator<port>` on Linux and macOS.
+  - The region is `SHM_videmulator<port>` on Windows and `/videmulator<port>` on Linux and macOS.
   - It holds a 24-byte header (width, height, fps, frame number, timestamp) followed by BGRA pixels.
 - The library:
   - finds the instance's console port from an adb address;
@@ -40,7 +40,7 @@ A C library that takes frames straight from a [ModAVD](https://github.com/ModAVD
 | Platform | Files | State |
 |---|---|---|
 | Windows x64 | `modavd_extras.dll`, the compatibility shell `external_renderer_ipc.dll` | Included in the ModAVD package; MAA and MaaFramework use it directly |
-| macOS arm64 | `libmodavd_extras.dylib` | Optional build, missing from some releases; capture was tested with the official Android Emulator |
+| macOS arm64 | `libmodavd_extras.dylib` | Required for releases. Next requires a build with shared video. |
 | Linux x64 | `libmodavd_extras.so` | Built and unit-tested in CI; end-to-end tested with the official Android Emulator |
 
 ## API
@@ -68,6 +68,9 @@ if (modavd_open(&p, &h) == MODAVD_OK) {
 
 - Every function returns `MODAVD_OK` (0) or a negative `MODAVD_E_*`.
 - On Linux and macOS, `modavd_open` starts the stream through the console by default (`screenrecord webrtc start`), so the console must be reachable and authentication must pass. After the emulator exits, an old shared memory region may remain, and without starting the stream you would get the previous frame. If you know the mapping belongs to the current instance and the stream is already on, pass `MODAVD_OPEN_NO_START` to skip the console. ModAVD's new engine does not have this command, so pass the flag there.
+- For Next on macOS or Linux, check `modavd_api_version() >= 5` before using `MODAVD_OPEN_NO_START | MODAVD_OPEN_WATCH`. Set `producer_path` to the absolute QEMU path in the trusted SDK. For input, set `console_token_path` to the absolute path of the private file in the isolated home (on macOS, `runtime/next/home/.emulator_console_auth_token`). Leave it null for capture only. Both paths are copied. Each read checks the writer. After exit the next read drops old pixels and returns `NOT_FOUND` until a replacement is ready, retrying at most four times per second. Each authentication checks the accepted socket and rereads the private file. A connection loss never replays an uncertain write.
+- Callers restricted to the v4 fields can supply the address `modavd-next:/absolute/path/to/next.conf` and a console port. If the caller only passes `emulator-<port>`, its launcher can set `MODAVD_NEXT_PROFILE` to the absolute binding path for that child alone. Both forms use zero flags. The library verifies the port and instance, attaches to the existing stream and monitors its producer. Keep this variable out of the global environment.
+- Use a private regular file owned by the current user with mode `0600`. Write six LF-terminated UTF-8 lines in order. Start with `modavd-next-v1`, followed by the decimal console port, instance index, instance directory identity as decimal `st_dev:st_ino`, canonical workspace path and canonical QEMU executable path. Both paths must be absolute. Use instance data from a verified Manager and export a fresh binding after recreating an instance. Keep console tokens out of the file.
 - Structs begin with `size`, so fields can be added later without breaking old callers.
 - `modavd_api_version()` goes up by one with every function or error code added, and functions are never removed. `modavd_capabilities()` tells what this instance can do.
 - `modavd_frame_info` carries the frame number and timestamp: callers can skip duplicate frames and tell "the picture did not change" from "the emulator is stuck".
@@ -124,7 +127,7 @@ Do not create a draft Release in the web UI to make the tag. CI accepts only tag
 
 `gh release create` first creates a draft while uploading assets. If an upload fails and leaves that draft behind, delete only the draft Release (keep the existing tag), then retry the workflow.
 
-The default CMake version is for development only; release CI supplies `MODAVD_EXTRAS_VERSION` from the tag. Windows and Linux remain required. If the optional macOS job cannot acquire a runner, cancel that release run and use Actions → Release → Run workflow on `main` with the existing unpublished tag and `build_macos=false`. The notes state when the dylib is absent. To reproduce a published version locally, set `./build.ps1 -Version X.Y.Z` to the numeric tag without `v`.
+CMake uses a development version by default. Release CI passes the numeric tag as `MODAVD_EXTRAS_VERSION`. Windows, Linux and macOS must all pass. Retry a failed build from Release on `main` using the existing unpublished tag. To reproduce a version locally use `./build.ps1 -Version X.Y.Z` without the leading `v`.
 
 ## License
 
