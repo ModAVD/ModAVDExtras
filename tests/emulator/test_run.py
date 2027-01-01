@@ -125,10 +125,11 @@ class EdgeInputDiagnostics(unittest.TestCase):
             self.assertEqual([call["rc"] for call in trace["calls"]], [run.OK, run.OK])
             first, second = trace["calls"]
             self.assertLessEqual(first["host_start_ns"], first["host_end_ns"])
-            self.assertLessEqual(first["host_end_ns"], trace["host_down_observed_ns"])
-            self.assertLessEqual(trace["host_down_observed_ns"], second["host_start_ns"])
+            self.assertLessEqual(first["host_end_ns"], second["host_start_ns"])
             self.assertLessEqual(second["host_start_ns"], second["host_end_ns"])
-            self.assertLessEqual(second["host_end_ns"], trace["host_up_observed_ns"])
+            # Nothing waits for Android while the contact is down (ModAVD/ModAVD#1138).
+            self.assertLessEqual(second["host_end_ns"], trace["host_down_observed_ns"])
+            self.assertLessEqual(trace["host_down_observed_ns"], trace["host_up_observed_ns"])
 
     def test_exact_up_unchanged(self):
         self.run_edge(1)

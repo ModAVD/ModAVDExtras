@@ -54,8 +54,8 @@ def check(condition, message):
         raise OracleFailure(message)
 
 
-def command(*args, **kwargs):
-    return sp.run(args, check=True, stdout=sp.PIPE, stderr=sp.PIPE, timeout=60, **kwargs).stdout
+def command(*args, timeout=60, **kwargs):
+    return sp.run(args, check=True, stdout=sp.PIPE, stderr=sp.PIPE, timeout=timeout, **kwargs).stdout
 
 
 def adb(*args):
@@ -1257,7 +1257,13 @@ def edge_check(lib, guest, index):
              "host_clock": "monotonic_ns", "calls": []}
     try:
         capture_layout(lib, handle, w, h)
+        # Lift at once and read both events afterwards. Android takes a press at
+        # the bottom center that lasts 400 ms for a long press on its navigation
+        # handle and cancels ours, and on a slow runner only seeing the press in
+        # logcat took up to 1034 ms. Turning assist_long_press_home_enabled off
+        # or raising long_press_timeout does not stop it.
         check(edge_api_call(trace, "down", lib.touch_down_, handle, 0, 0, x, y, 512) == OK, f"edge down {x},{y}")
+        check(edge_api_call(trace, "up", lib.touch_up_, handle, 0, 0) == OK, f"edge up {x},{y}")
         down = next_event(guest, "T", cursor, lambda e: e[0] in (0, 1, 3, 5, 6), "edge down")
         trace["host_down_observed_ns"] = time.monotonic_ns()
         trace["guest_down"] = down
@@ -1266,7 +1272,6 @@ def edge_check(lib, guest, index):
         ax, ay, pressure = down[2][pointer]
         check(abs(ax-x) <= 0.25 and abs(ay-y) <= 0.25 and abs(pressure-0.5) <= 0.03,
               f"edge {index}: received {(ax,ay,pressure)}, expected {(x,y,0.5)}")
-        check(edge_api_call(trace, "up", lib.touch_up_, handle, 0, 0) == OK, f"edge up {x},{y}")
         up = next_event(guest, "T", cursor, lambda e: e[0] in (0, 1, 3, 5, 6), "edge up")
         trace["host_up_observed_ns"] = time.monotonic_ns()
         trace["guest_up"] = up
@@ -1482,6 +1487,11 @@ class Emulator:
             adb("shell", "wm", "dismiss-keyguard")
             adb("shell", "input", "keyevent", "82")
             adb("install", "-r", str(OUT / "probe.apk"))
+            # sys.boot_completed comes before Android has delivered its boot
+            # broadcasts. Until then it can redraw the Probe once more: a touch
+            # found no window, and the status bar stayed on the screen although
+            # the window manager called it hidden. 12 s on average, 39 s at most.
+            command("adb", "-s", SERIAL, "shell", "am", "wait-for-broadcast-idle", timeout=180)
         except (OracleFailure, sp.SubprocessError, OSError) as exc:
             # Includes an adb TimeoutExpired at ANY stage of boot. This is a
             # boot/setup failure, not a capture or input oracle failure.
