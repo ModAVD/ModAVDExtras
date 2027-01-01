@@ -30,7 +30,8 @@ def previous_tag(tag: str, tags: list[str], reachable: list[str], target: str) -
     return git("describe", "--tags", "--abbrev=0", *patterns, target) if patterns else None
 
 
-def validate(tag: str, event_ref: str, event_sha: str, *, dispatch: bool = False) -> tuple[str, str | None]:
+def validate(tag: str, event_ref: str, event_sha: str, *, dispatch: bool = False,
+             any_order: bool = False) -> tuple[str, str | None]:
     if not TAG.fullmatch(tag):
         raise ValueError("Expected a numeric vX.Y.Z tag")
     ref = f"refs/tags/{tag}"
@@ -47,6 +48,8 @@ def validate(tag: str, event_ref: str, event_sha: str, *, dispatch: bool = False
     )
     if belongs.returncode:
         raise ValueError("Tag target must be an ancestor of origin/main")
+    if any_order:
+        return target, None
     return target, previous_tag(
         tag, git("tag", "--list").splitlines(), git("tag", "--list", "--merged", target).splitlines(), target
     )
@@ -100,6 +103,7 @@ def main() -> None:
     check.add_argument("sha")
     check.add_argument("--output", type=Path, required=True)
     check.add_argument("--dispatch", action="store_true")
+    check.add_argument("--any-order", action="store_true", help="allow newer tags; no previous tag is reported")
     check.add_argument("--launcher-apk", action="store_true")
     check.add_argument("--android", action="store_true")
     verify = sub.add_parser("verify-remote")
@@ -112,7 +116,8 @@ def main() -> None:
     args = p.parse_args()
     try:
         if args.command == "check":
-            commit, previous = validate(args.tag, args.ref, args.sha, dispatch=args.dispatch)
+            commit, previous = validate(args.tag, args.ref, args.sha, dispatch=args.dispatch,
+                                        any_order=args.any_order)
             code = android_code(args.tag) if args.android or args.launcher_apk else None
             with args.output.open("a", encoding="utf-8", newline="\n") as out:
                 out.write(

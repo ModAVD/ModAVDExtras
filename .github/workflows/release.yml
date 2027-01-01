@@ -47,11 +47,27 @@ jobs:
         shell: bash
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
+          MACOS_ONLY: ${{ inputs.macos_only }}
         run: |
           set -euo pipefail
           args=()
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then args+=(--dispatch); fi
+          # A newer tag must not block the macOS library of a release that is already out.
+          if [[ "$MACOS_ONLY" == true ]]; then args+=(--any-order); fi
           python3 -B -I -X utf8 scripts/tag_release.py check "$TAG" "$GITHUB_REF" "$GITHUB_SHA" --output "$GITHUB_OUTPUT" "${args[@]}"
+      - name: Require a published release without the macOS library
+        if: inputs.macos_only
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          state=$(gh release view "$TAG" --repo "github.com/$GITHUB_REPOSITORY" --json isDraft,assets \
+            --jq '"\(.isDraft) \(any(.assets[]; .name == "libmodavd_extras.dylib"))"')
+          if [ "$state" != "false false" ]; then
+            echo "::error::$TAG must be published and must not already have the macOS library"; exit 1
+          fi
 
   windows:
     if: github.repository == 'ModAVD/ModAVDExtras' && !inputs.macos_only
@@ -242,11 +258,6 @@ jobs:
         run: |
           set -euo pipefail
           python3 -B -I -X utf8 scripts/tag_release.py verify-remote "$TAG" "$TARGET"
-          state=$(gh release view "$TAG" --repo "github.com/$GITHUB_REPOSITORY" --json isDraft,assets \
-            --jq '"\(.isDraft) \(any(.assets[]; .name == "libmodavd_extras.dylib"))"')
-          if [ "$state" != "false false" ]; then
-            echo "::error::$TAG must be published and must not already have the macOS library"; exit 1
-          fi
           release_tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
           if grep -Fxq -- "$TAG-macos" <<< "$release_tags"; then
             echo "::error::$TAG-macos already exists"; exit 1
@@ -254,8 +265,10 @@ jobs:
           python3 -X utf8 scripts/component_release.py --dist "$RUNNER_TEMP/dist" --asset libmodavd_extras.dylib
           url="https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
           printf '%s\n\n%s\n' \
-            "[$VERSION]($url) 的 macOS 库，由同一提交编译。Windows 和 Linux 库在原版本里。" \
-            "The macOS library for [$VERSION]($url), built from the same commit. The Windows and Linux libraries are in the original release." \
+            "[$VERSION]($url) 的 macOS 库，由同一提交 $TARGET 编译。Windows 和 Linux 库在原版本里。" \
+            "The macOS library for [$VERSION]($url), built from the same commit $TARGET. The Windows and Linux libraries are in the original release." \
             > "$RUNNER_TEMP/notes.md"
-          gh release create "$TAG-macos" --repo "github.com/$GITHUB_REPOSITORY" --target "$TARGET" --latest=false \
+          # The workflow token may not tag a commit whose workflow files differ from main,
+          # so the new tag points at main; the notes name the commit the library was built from.
+          gh release create "$TAG-macos" --repo "github.com/$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false \
             --title "ModAVDExtras $VERSION (macOS)" --notes-file "$RUNNER_TEMP/notes.md" "$RUNNER_TEMP/dist/"*

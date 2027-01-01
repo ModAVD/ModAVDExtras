@@ -128,7 +128,7 @@ The default CMake version is for development only; release CI supplies `MODAVD_E
 
 - If the macOS job fails or gets no runner within 15 minutes, it is queued again automatically, up to three times and about an hour in all. After that Windows and Linux are released, and the notes say the macOS library is missing.
 - To skip the wait, cancel that release run, then use Actions → Release → Run workflow on `main` with the existing unpublished tag and `build_macos` off.
-- To add the macOS library later, run Release on `main` with the latest published tag and `macos_only` ticked. Files cannot be added to a published release, so the library is released separately as `vX.Y.Z-macos`, built from the same commit.
+- To add the macOS library later, run Release on `main` with the published tag that lacks it and `macos_only` ticked. Files cannot be added to a published release, so the library is released separately as `vX.Y.Z-macos`, built from the same commit as the original. The new tag points at the current `main`; the notes name the commit it was built from.
 
 To reproduce a published version locally, set `./build.ps1 -Version X.Y.Z` to the numeric tag without `v`.
 
